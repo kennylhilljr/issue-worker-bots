@@ -810,8 +810,10 @@ MODEL_TIMEOUT = 1800       # seconds for one analysis or approval call
 CODEX_THREAD_STORE = 'experimental_thread_store={type="in_memory", id="iwb"}'   # see run_model
 # Read-only Codex runs load nothing from $CODEX_HOME/config.toml (its MCP servers, plugins and settings); auth.json
 # still logs in. web search and the account's Codex apps are on by default, so they are turned off too: MCP servers,
-# apps and web search run outside the -s read-only sandbox. An unknown flag, -c key or feature fails the run, so a
-# Codex without these controls never runs unrestricted (codex-cli 0.178.0, issue #117).
+# apps and web search run outside the -s read-only sandbox. A system or managed Codex config layer (none on this
+# host) is still loaded: --ignore-user-config skips only the user's file, and -c mcp_servers={} merges, not
+# replaces. An unknown flag, -c key or feature fails the run, so a Codex without these controls never runs
+# unrestricted (codex-cli 0.178.0, issue #117).
 CODEX_ISOLATION = ("--ignore-user-config", "-c", 'web_search="disabled"', "--disable", "apps", "--disable", "plugins")
 
 
@@ -845,8 +847,8 @@ def run_model(agent, prompt, stdin, cwd, model=None):
     from it (Claude Code `--setting-sources user`, Codex hooks off) and gets drive_env's scrubbed environment.
     Claude Code gets only the built-in tools Read, Grep, Glob and Agent (`--tools`) and runs no hooks at all
     (`disableAllHooks`), so neither EnterWorktree nor a user plugin hook can change the clone (issue #116).
-    Codex gets CODEX_ISOLATION: no MCP servers, plugins, Codex apps or web search, which run outside its sandbox
-    (issue #117); its login still comes from CODEX_HOME."""
+    Codex gets CODEX_ISOLATION: none of the user's MCP servers or plugins, and no Codex apps or web search, which run
+    outside its sandbox (issue #117); its login still comes from CODEX_HOME."""
     m = model or analysis_model(agent)
     env = drive_env()
     if agent == "claude":
