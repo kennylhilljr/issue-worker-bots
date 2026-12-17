@@ -82,7 +82,7 @@ class Workflow(unittest.TestCase):
         steps = children(self.lines, ("jobs", "tests", "steps"))
         self.assertEqual(direct(steps), [
             "- uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4",
-            "- uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5",
+            "- uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0",
             "- run: python3 scripts/check.py",
         ])
         self.assertIn("python-version: ${{ matrix.python-version }}", [text for _, text in steps])
@@ -102,7 +102,7 @@ class Workflow(unittest.TestCase):
         self.assertTrue(uses)
         for text in uses:
             with self.subTest(uses=text):
-                self.assertRegex(text, r"^(- )?uses: [\w.-]+/[\w.-]+@[0-9a-f]{40} # v\d+$")
+                self.assertRegex(text, r"^(- )?uses: [\w.-]+/[\w.-]+@[0-9a-f]{40} # v\d+(?:\.\d+)*$")
 
     def test_no_secrets(self):
         self.assertNotIn("secrets.", self.block)
