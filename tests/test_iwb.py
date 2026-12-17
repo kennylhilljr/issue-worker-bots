@@ -2127,7 +2127,7 @@ class Scan(ScanFixture):
         self.assertEqual([t for t in allowed if t not in ("Read", "Grep", "Glob", "Agent")], [])
         self.assertEqual(claude[claude.index("--permission-mode") + 1], "dontAsk")
         self.assertEqual(claude[claude.index("--disallowedTools") + 1],
-                         "Bash Edit Write NotebookEdit WebFetch WebSearch")
+                         "Bash Edit Write NotebookEdit WebFetch WebSearch EnterWorktree ExitWorktree Skill Workflow")
         for flag in ("--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--agents",
                      "--plugin-dir", "--add-dir"):
             self.assertNotIn(flag, claude)
@@ -2141,6 +2141,21 @@ class Scan(ScanFixture):
         self.assertEqual(codex.count("-s"), 1)
         for flag in ("--full-auto", "--dangerously-bypass-approvals-and-sandbox", "--add-dir", "--sandbox"):
             self.assertNotIn(flag, codex)
+
+    def test_claude_tools_and_hooks_keep_the_clone_unchanged(self):
+        # issue #116: with only --allowedTools, EnterWorktree created a worktree and branch in the clone and Skill
+        # ran, and a user plugin's session hook wrote files into it. --tools leaves only these built-in tools for
+        # the parent and its subagents, and disableAllHooks stops every hook. Checked against claude 2.1.345.
+        self.scan(force=True)
+        claude = self.cmds[0]
+        self.assertIn("--tools", claude)
+        self.assertEqual(claude.count("--tools"), 1)
+        self.assertEqual(claude[claude.index("--tools") + 1].split(","), ["Read", "Grep", "Glob", "Agent"])
+        denied = claude[claude.index("--disallowedTools") + 1].split()
+        for tool in ("EnterWorktree", "ExitWorktree", "Skill", "Workflow"):
+            self.assertIn(tool, denied)
+        self.assertIn("--settings", claude)
+        self.assertEqual(json.loads(claude[claude.index("--settings") + 1]), {"disableAllHooks": True})
 
     def test_prompts_allow_subagents_and_one_answer(self):
         # issue #115: each read-only prompt says the model may delegate in parallel and must merge the
@@ -2161,7 +2176,9 @@ class Scan(ScanFixture):
         self.scan(force=True)
         claude, codex = self.cmds[0], self.cmds[1]
         self.assertEqual(claude[claude.index("--setting-sources") + 1], "user")
-        self.assertNotIn("--settings", claude)
+        # the only settings passed on the command line turn every hook off (issue #116), and none come from the clone
+        self.assertEqual(claude.count("--settings"), 1)
+        self.assertEqual(json.loads(claude[claude.index("--settings") + 1]), {"disableAllHooks": True})
         self.assertIn(["--disable", "hooks"], [codex[i:i + 2] for i in range(len(codex) - 1)])
         self.assertEqual(self.envs, [{"PATH": "/usr/bin:/bin", "HOME": "/nonexistent"}] * 2)
 
@@ -3086,7 +3103,7 @@ class ScanDocs(unittest.TestCase):
                "JSON", "read-only", "Read Grep Glob", "MCP", "-s read-only", "at least 80", "fingerprint",
                "highest confidence", "bot:proposed", "<!-- iwb-scan:<fingerprint> -->", "open or closed",
                "never filed blind", "bot:work", "iwb-scan-meta", "compatible", "at most 8", "split by area",
-               "checklist", "scan lock")
+               "checklist", "scan lock", "--tools", "disableAllHooks")
 
     def check(self, name):
         text = (ROOT / name).read_text()

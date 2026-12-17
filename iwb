@@ -831,18 +831,25 @@ def run_cli(cmd, stdin, cwd=None, timeout=MODEL_TIMEOUT, env=None):
         return p.returncode, out.read(), err.read()
 
 
+READONLY_TOOLS = "Read,Grep,Glob,Agent"   # the only built-in tools a read-only Claude run has (#116)
+
+
 def run_model(agent, prompt, stdin, cwd, model=None):
     """Run a model read-only (analysis model by default). Returns its final answer text, or raises RuntimeError.
     `cwd` is a clone of a target repository, whose files a bot may have changed: the CLI loads no settings or hooks
-    from it (Claude Code `--setting-sources user`, Codex hooks off) and gets drive_env's scrubbed environment."""
+    from it (Claude Code `--setting-sources user`, Codex hooks off) and gets drive_env's scrubbed environment.
+    Claude Code gets only the built-in tools Read, Grep, Glob and Agent (`--tools`) and runs no hooks at all
+    (`disableAllHooks`), so neither EnterWorktree nor a user plugin hook can change the clone (issue #116)."""
     m = model or analysis_model(agent)
     env = drive_env()
     if agent == "claude":
         cmd = ["claude", "-p", prompt, "--model", m["model"], "--effort", m["effort"], "--output-format", "text",
                "--setting-sources", "user", "--no-session-persistence", "--strict-mcp-config",
                "--permission-mode", "dontAsk",
+               "--tools", READONLY_TOOLS, "--settings", json.dumps({"disableAllHooks": True}),
                "--allowedTools", "Read Grep Glob Agent",
-               "--disallowedTools", "Bash Edit Write NotebookEdit WebFetch WebSearch"]
+               "--disallowedTools", "Bash Edit Write NotebookEdit WebFetch WebSearch EnterWorktree ExitWorktree "
+                                    "Skill Workflow"]
         code, stdout, stderr = run_cli(cmd, stdin, cwd=cwd, env=env)
         out = stdout
     else:
