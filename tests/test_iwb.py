@@ -2105,7 +2105,7 @@ class Scan(ScanFixture):
         self.scan(force=True)
         self.assertEqual([c[0] for c in self.cmds], ["claude", "codex", "claude"])
         claude, codex = self.cmds[0], self.cmds[1]
-        self.assertEqual(claude[claude.index("--allowedTools") + 1], "Read Grep Glob")
+        self.assertEqual(claude[claude.index("--allowedTools") + 1], "Read Grep Glob Agent")
         denied = claude[claude.index("--disallowedTools") + 1].split()
         for tool in ("Bash", "Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch"):
             self.assertIn(tool, denied)
@@ -2114,6 +2114,61 @@ class Scan(ScanFixture):
         self.assertIn(["-s", "read-only"], [codex[i:i + 2] for i in range(len(codex) - 1)])
         self.assertEqual(json.loads(iwb.STATE.read_text())["_last_scan_agent"], "claude")
 
+    def test_multi_agent_keeps_the_readonly_boundary(self):
+        # issue #115: subagents may run (Claude Code's Agent tool, Codex multi_agent_v2), but the parent's limits
+        # bind them: Claude's subagents share its permission context, so the deny list and dontAsk still decide
+        # every tool call, and Codex's run under the same -s read-only sandbox. Checked against the real CLIs
+        # (claude 2.1.345, codex-cli 0.178.0) in the pull request for #115.
+        self.scan(force=True)
+        self.scan(force=True)
+        claude, codex = self.cmds[0], self.cmds[1]
+        allowed = claude[claude.index("--allowedTools") + 1].split()
+        self.assertIn("Agent", allowed)
+        self.assertEqual([t for t in allowed if t not in ("Read", "Grep", "Glob", "Agent")], [])
+        self.assertEqual(claude[claude.index("--permission-mode") + 1], "dontAsk")
+        self.assertEqual(claude[claude.index("--disallowedTools") + 1],
+                         "Bash Edit Write NotebookEdit WebFetch WebSearch EnterWorktree ExitWorktree Skill Workflow")
+        for flag in ("--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--agents",
+                     "--plugin-dir", "--add-dir"):
+            self.assertNotIn(flag, claude)
+        pairs = [codex[i:i + 2] for i in range(len(codex) - 1)]
+        self.assertIn(["--enable", "multi_agent_v2"], pairs)
+        # subagents need the parent's thread from a store; the in-memory one keeps --ephemeral's no-persistence,
+        # and --ephemeral itself would keep the thread out of it
+        self.assertNotIn("--ephemeral", codex)
+        self.assertIn(["-c", 'experimental_thread_store={type="in_memory", id="iwb"}'], pairs)
+        self.assertIn(["-s", "read-only"], pairs)
+        self.assertEqual(codex.count("-s"), 1)
+        for flag in ("--full-auto", "--dangerously-bypass-approvals-and-sandbox", "--add-dir", "--sandbox"):
+            self.assertNotIn(flag, codex)
+
+    def test_claude_tools_and_hooks_keep_the_clone_unchanged(self):
+        # issue #116: with only --allowedTools, EnterWorktree created a worktree and branch in the clone and Skill
+        # ran, and a user plugin's session hook wrote files into it. --tools leaves only these built-in tools for
+        # the parent and its subagents, and disableAllHooks stops every hook. Checked against claude 2.1.345.
+        self.scan(force=True)
+        claude = self.cmds[0]
+        self.assertIn("--tools", claude)
+        self.assertEqual(claude.count("--tools"), 1)
+        self.assertEqual(claude[claude.index("--tools") + 1].split(","), ["Read", "Grep", "Glob", "Agent"])
+        denied = claude[claude.index("--disallowedTools") + 1].split()
+        for tool in ("EnterWorktree", "ExitWorktree", "Skill", "Workflow"):
+            self.assertIn(tool, denied)
+        self.assertIn("--settings", claude)
+        self.assertEqual(json.loads(claude[claude.index("--settings") + 1]), {"disableAllHooks": True})
+
+    def test_prompts_allow_subagents_and_one_answer(self):
+        # issue #115: each read-only prompt says the model may delegate in parallel and must merge the
+        # findings into its single answer in the existing format
+        line = ("You may hand independent reads and checks to subagents running in parallel; they get your "
+                "read-only tools and\nno more. Merge their findings into your single final answer, in the format "
+                "below.\n")
+        for prompt in (iwb.ANALYSIS_PROMPT, iwb.APPROVAL_PROMPT, iwb.SCAN_PROMPT):
+            self.assertEqual(prompt.count(line), 1)
+            self.assertLess(prompt.index(line), prompt.index("```json"))
+        self.scan(force=True)
+        self.assertIn(line, self.cmds[0][self.cmds[0].index("-p") + 1])
+
     def test_clone_settings_hooks_and_environment_are_not_used(self):
         # the clone is a target repository a bot may have changed: its .claude/settings.json hooks or Codex hooks
         # must not run, and the CLI gets drive_env's scrubbed environment, not iwb's own (issue #103)
@@ -2121,7 +2176,9 @@ class Scan(ScanFixture):
         self.scan(force=True)
         claude, codex = self.cmds[0], self.cmds[1]
         self.assertEqual(claude[claude.index("--setting-sources") + 1], "user")
-        self.assertNotIn("--settings", claude)
+        # the only settings passed on the command line turn every hook off (issue #116), and none come from the clone
+        self.assertEqual(claude.count("--settings"), 1)
+        self.assertEqual(json.loads(claude[claude.index("--settings") + 1]), {"disableAllHooks": True})
         self.assertIn(["--disable", "hooks"], [codex[i:i + 2] for i in range(len(codex) - 1)])
         self.assertEqual(self.envs, [{"PATH": "/usr/bin:/bin", "HOME": "/nonexistent"}] * 2)
 
@@ -3046,7 +3103,7 @@ class ScanDocs(unittest.TestCase):
                "JSON", "read-only", "Read Grep Glob", "MCP", "-s read-only", "at least 80", "fingerprint",
                "highest confidence", "bot:proposed", "<!-- iwb-scan:<fingerprint> -->", "open or closed",
                "never filed blind", "bot:work", "iwb-scan-meta", "compatible", "at most 8", "split by area",
-               "checklist", "scan lock")
+               "checklist", "scan lock", "--tools", "disableAllHooks")
 
     def check(self, name):
         text = (ROOT / name).read_text()
