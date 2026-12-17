@@ -1,5 +1,5 @@
 """Tests for iwb intake. No network: GitHub reads and bot posts are faked. Run: python3 -m unittest discover -s tests"""
-import importlib.util, io, json, os, re, shlex, shutil, sys, tempfile, time, unittest
+import importlib.util, io, json, os, re, shlex, shutil, subprocess, sys, tempfile, threading, time, unittest
 from unittest import mock
 import contextlib
 from contextlib import redirect_stderr, redirect_stdout
@@ -4366,18 +4366,25 @@ class DriveProcess(unittest.TestCase):
         iwb.ECC.write_text(f"#!/bin/sh\nsleep 300 &\necho $! > {self.pidfile}\nwait\n")
         iwb.ECC.chmod(0o755)
 
-    def child_alive(self):
+    def child_alive(self, within=5):
         for _ in range(50):
             if self.pidfile.exists() and self.pidfile.read_text().strip():
                 break
             time.sleep(0.1)
         try:
-            iwb.os.kill(int(self.pidfile.read_text()), 0)
-            return True
+            pid = int(self.pidfile.read_text())
         except (FileNotFoundError, ValueError):
             return False            # killed before it wrote the pid: the child it started is in the killed group
-        except ProcessLookupError:
-            return False
+        # a killed child can still exist for a moment on a loaded runner, so only one that outlives the window is alive (#125)
+        end = time.time() + within
+        while True:
+            try:
+                iwb.os.kill(pid, 0)
+            except (ProcessLookupError, PermissionError):
+                return False        # gone; macOS reports EPERM for zombies (see kill_group)
+            if time.time() >= end:
+                return True
+            time.sleep(0.1)
 
     def test_child_alive_is_false_when_the_pid_was_never_written(self):
         # a loaded machine can kill the stand-in before `echo $!` runs; that failed the suite in a coding run (#41)
@@ -4386,6 +4393,21 @@ class DriveProcess(unittest.TestCase):
         self.pidfile.write_text("")
         self.assertFalse(self.child_alive())
         self.assertLess(time.time() - start, 30)
+
+    def test_child_alive_waits_for_a_child_that_is_still_dying(self):
+        # alive at the first probe, gone a moment later: the race behind the flaky timeout test (#125)
+        p = subprocess.Popen(["sleep", "1"])
+        self.addCleanup(p.wait)
+        self.pidfile.write_text(str(p.pid))
+        threading.Thread(target=p.wait, daemon=True).start()     # reap it the way launchd reaps an orphan
+        self.assertFalse(self.child_alive())
+
+    def test_child_alive_is_true_for_a_child_that_survives(self):
+        p = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.pidfile.write_text(str(p.pid))
+        self.assertTrue(self.child_alive(within=0.5))
 
     def test_bot_stop_kills_the_whole_process_group(self):
         asked = []
