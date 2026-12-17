@@ -2111,7 +2111,12 @@ class Scan(ScanFixture):
             self.assertIn(tool, denied)
         self.assertIn("--strict-mcp-config", claude)
         self.assertNotIn("--mcp-config", claude)
-        self.assertIn(["-s", "read-only"], [codex[i:i + 2] for i in range(len(codex) - 1)])
+        pairs = [codex[i:i + 2] for i in range(len(codex) - 1)]
+        self.assertIn(["-s", "read-only"], pairs)
+        # issue #117: no user MCP servers, plugins, Codex apps or web search
+        self.assertIn("--ignore-user-config", codex)
+        for pair in (["-c", 'web_search="disabled"'], ["--disable", "apps"], ["--disable", "plugins"]):
+            self.assertIn(pair, pairs)
         self.assertEqual(json.loads(iwb.STATE.read_text())["_last_scan_agent"], "claude")
 
     def test_multi_agent_keeps_the_readonly_boundary(self):
@@ -3096,6 +3101,104 @@ class ScanWiring(unittest.TestCase):
         self.assertIn("iwb scan [--repo owner/repo] [--force] [--dry-run]", iwb.__doc__)
 
 
+class ReadOnlyModel(unittest.TestCase):
+    """run_model's Codex argv for analysis, approval and scan: the user's MCP servers, plugins, Codex apps and web
+    search run outside -s read-only, so none of them load (issue #117). Checked against codex-cli 0.178.0 in the
+    pull request for #117: the parent and a multi_agent_v2 child listed none of them and the login still worked."""
+    ENV = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "CODEX_HOME": "/nonexistent/.codex"}
+    ISOLATION = [["--ignore-user-config"], ["-c", 'web_search="disabled"'], ["--disable", "apps"],
+                 ["--disable", "plugins"]]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cwd = Path(self.tmp.name, "clone", "repo")
+        self.cwd.mkdir(parents=True)
+        self.calls, self.results = [], []
+
+        def fake_cli(cmd, stdin, cwd=None, timeout=None, env=None):
+            self.calls.append({"cmd": cmd, "stdin": stdin, "cwd": cwd, "env": env})
+            code, answer = self.results.pop(0) if self.results else (0, "the answer")
+            if answer is not None:
+                Path(cmd[cmd.index("-o") + 1]).write_text(answer)
+            return code, "", "boom"
+        # registered after the temporary directory, so the patches are undone before it is removed
+        for name, value in (("run_cli", fake_cli), ("drive_env", lambda: dict(self.ENV)),
+                            ("analysis_model", lambda agent: {"model": "gpt-default", "effort": "high"}),
+                            ("CONFIG", Path(self.tmp.name, "config.json")), ("STATE", Path(self.tmp.name, "state.json"))):
+            patcher = mock.patch.object(iwb, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def run_codex(self, model=None):
+        return iwb.run_model("codex", "the prompt", "the issue", str(self.cwd), model=model)
+
+    def pairs(self, cmd):
+        return [cmd[i:i + 2] for i in range(len(cmd) - 1)]
+
+    def assertIsolated(self, cmd):
+        self.assertIn("--ignore-user-config", cmd)
+        self.assertEqual(cmd.count("--ignore-user-config"), 1)
+        for pair in self.ISOLATION[1:]:
+            self.assertIn(pair, self.pairs(cmd))
+        # nothing turns a tool source back on, and no MCP server is passed on the command line
+        for flag in ("--enable", "-c"):
+            values = [cmd[i + 1] for i, a in enumerate(cmd[:-1]) if a == flag]
+            self.assertEqual([v for v in values if re.search(r"apps|plugins|web_search|mcp", v)
+                              and v != 'web_search="disabled"'], [])
+
+    def test_default_model_runs_isolated(self):
+        self.assertEqual(self.run_codex(), "the answer")
+        (call,) = self.calls
+        cmd = call["cmd"]
+        self.assertEqual(cmd[:2], ["codex", "exec"])
+        self.assertIsolated(cmd)
+        pairs = self.pairs(cmd)
+        for pair in (["-m", "gpt-default"], ["-c", 'model_reasoning_effort="high"'], ["-s", "read-only"],
+                     ["--disable", "hooks"], ["--enable", "multi_agent_v2"], ["-c", iwb.CODEX_THREAD_STORE],
+                     ["-C", str(self.cwd)], ["-o", str(self.cwd.parent / "answer.md")]):
+            self.assertIn(pair, pairs)
+        self.assertEqual(cmd[-1], "the prompt")
+        self.assertEqual(call["stdin"], "the issue")
+        # the scrubbed environment keeps CODEX_HOME, where the login is found
+        self.assertEqual(call["env"], self.ENV)
+
+    def test_explicit_model_runs_isolated(self):
+        # approval passes its own model
+        self.run_codex(model={"model": "gpt-review", "effort": "medium"})
+        cmd = self.calls[0]["cmd"]
+        self.assertIsolated(cmd)
+        self.assertIn(["-m", "gpt-review"], self.pairs(cmd))
+        self.assertIn(["-c", 'model_reasoning_effort="medium"'], self.pairs(cmd))
+
+    def test_isolation_pins_the_exact_arguments(self):
+        self.assertEqual(list(iwb.CODEX_ISOLATION), [a for pair in self.ISOLATION for a in pair])
+        self.run_codex()
+        cmd = self.calls[0]["cmd"]
+        start = cmd.index("--ignore-user-config")
+        self.assertEqual(cmd[start:start + len(iwb.CODEX_ISOLATION)], list(iwb.CODEX_ISOLATION))
+
+    def test_failure_is_not_retried_unrestricted(self):
+        for result in ((1, "partial"), (0, None), (0, "  \n")):
+            with self.subTest(result=result):
+                self.calls.clear()
+                (self.cwd.parent / "answer.md").unlink(missing_ok=True)
+                self.results = [result]
+                with self.assertRaises(RuntimeError):
+                    self.run_codex()
+                self.assertEqual(len(self.calls), 1)
+                self.assertIsolated(self.calls[0]["cmd"])
+
+    def test_claude_keeps_its_restrictions(self):
+        with mock.patch.object(iwb, "run_cli", lambda cmd, stdin, cwd=None, timeout=None, env=None:
+                               self.calls.append({"cmd": cmd}) or (0, "ok", "")):
+            iwb.run_model("claude", "the prompt", "", str(self.cwd))
+        cmd = self.calls[0]["cmd"]
+        self.assertIn("--strict-mcp-config", cmd)
+        self.assertNotIn("--ignore-user-config", cmd)
+        self.assertIn("WebSearch", cmd[cmd.index("--disallowedTools") + 1].split())
+
+
 class ScanDocs(unittest.TestCase):
     """README.md and DESIGN.md each document iwb scan on their own; neither may leave a part of it out."""
     PHRASES = ("iwb scan", "scan_repos", "off by default", "scan_interval_days", "default 7", "failed_at",
@@ -3103,7 +3206,8 @@ class ScanDocs(unittest.TestCase):
                "JSON", "read-only", "Read Grep Glob", "MCP", "-s read-only", "at least 80", "fingerprint",
                "highest confidence", "bot:proposed", "<!-- iwb-scan:<fingerprint> -->", "open or closed",
                "never filed blind", "bot:work", "iwb-scan-meta", "compatible", "at most 8", "split by area",
-               "checklist", "scan lock", "--tools", "disableAllHooks")
+               "checklist", "scan lock", "--tools", "disableAllHooks", "--ignore-user-config",
+               'web_search="disabled"', "--disable apps", "--disable plugins")
 
     def check(self, name):
         text = (ROOT / name).read_text()
