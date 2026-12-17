@@ -2133,7 +2133,10 @@ class Scan(ScanFixture):
             self.assertNotIn(flag, claude)
         pairs = [codex[i:i + 2] for i in range(len(codex) - 1)]
         self.assertIn(["--enable", "multi_agent_v2"], pairs)
-        self.assertNotIn("--ephemeral", codex)      # a subagent spawn needs the parent's saved session
+        # subagents need the parent's thread from a store; the in-memory one keeps --ephemeral's no-persistence,
+        # and --ephemeral itself would keep the thread out of it
+        self.assertNotIn("--ephemeral", codex)
+        self.assertIn(["-c", 'experimental_thread_store={type="in_memory", id="iwb"}'], pairs)
         self.assertIn(["-s", "read-only"], pairs)
         self.assertEqual(codex.count("-s"), 1)
         for flag in ("--full-auto", "--dangerously-bypass-approvals-and-sandbox", "--add-dir", "--sandbox"):

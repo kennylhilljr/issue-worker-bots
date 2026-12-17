@@ -807,6 +807,7 @@ def clone(repo, bot):
 
 
 MODEL_TIMEOUT = 1800       # seconds for one analysis or approval call
+CODEX_THREAD_STORE = 'experimental_thread_store={type="in_memory", id="iwb"}'   # see run_model
 
 
 def run_cli(cmd, stdin, cwd=None, timeout=MODEL_TIMEOUT, env=None):
@@ -846,11 +847,14 @@ def run_model(agent, prompt, stdin, cwd, model=None):
         out = stdout
     else:
         outfile = Path(cwd).parent / "answer.md"
-        # no --ephemeral: multi_agent_v2 loads the parent's saved session to start a subagent, and with
-        # --ephemeral every spawn fails with "no rollout found for thread" (codex-cli 0.178.0, issue #115)
+        # multi_agent_v2 reads the parent's thread from the thread store to start a subagent, and --ephemeral keeps
+        # the thread out of every store: spawns fail ("no rollout found for thread", "no thread with id"). The
+        # in-memory store replaces --ephemeral: subagents start, and nothing about the run is written to CODEX_HOME
+        # (no session file, no thread rows in its SQLite stores). -c rejects unknown keys, so a Codex without this
+        # setting fails the run instead of saving it (codex-cli 0.178.0, issue #115)
         cmd = ["codex", "exec", "-m", m["model"], "-c", f'model_reasoning_effort="{m["effort"]}"', "-s", "read-only",
-               "--disable", "hooks", "--enable", "multi_agent_v2", "--skip-git-repo-check",
-               "-C", cwd, "-o", str(outfile), prompt]
+               "--disable", "hooks", "--enable", "multi_agent_v2", "-c", CODEX_THREAD_STORE,
+               "--skip-git-repo-check", "-C", cwd, "-o", str(outfile), prompt]
         code, stdout, stderr = run_cli(cmd, stdin, env=env)
         out = outfile.read_text() if outfile.exists() else ""
     if code != 0 or not out.strip():
