@@ -831,27 +831,33 @@ class CodexConfigError(RuntimeError):
 
 def codex_mcp_servers(env, cwd):
     """Names of the MCP servers a `codex exec --ignore-user-config` run in `cwd` would load: those from every config
-    layer but the user's (a system /etc/codex/config.toml, managed_config.toml, an MDM profile). `codex mcp list`
-    takes no --ignore-user-config, so it runs with CODEX_HOME set to a new empty directory instead, with
-    CODEX_ISOLATION's feature flags. Raises CodexConfigError when the list fails or isn't the JSON list it prints
-    (codex-cli 0.178.0: [] with no servers, else objects with a "name"), so an unreadable config never passes."""
+    layer but the user's (a system /etc/codex/config.toml, managed_config.toml, an MDM profile, cloud-managed config
+    for the signed-in workspace). `codex mcp list` takes no --ignore-user-config, so it runs with CODEX_HOME set to a
+    new directory holding only symlinks to the login (auth.json, and auth.lock so a token refresh is serialized with
+    other runs; Codex writes through a credential symlink to its target), with CODEX_ISOLATION's feature flags. It
+    runs through run_cli, so a timeout kills Codex's whole process group. Raises CodexConfigError when the list
+    fails or isn't the JSON list it prints (codex-cli 0.178.0: [] with no servers, else objects with a "name"),
+    so an unreadable config never passes."""
+    real = Path(env.get("CODEX_HOME") or Path(env.get("HOME") or Path.home(), ".codex"))
     home = tempfile.mkdtemp(prefix="iwb-codex-home-")
     try:
-        r = subprocess.run(["codex", "mcp", "list", "--json", "--disable", "apps", "--disable", "plugins"],
-                           cwd=cwd, env={**env, "CODEX_HOME": home}, stdin=subprocess.DEVNULL,
-                           capture_output=True, text=True, timeout=CODEX_PREFLIGHT_TIMEOUT)
-    except (OSError, subprocess.SubprocessError) as e:
+        for name in ("auth.json", "auth.lock"):
+            if (real / name).is_file():
+                os.symlink(real / name, Path(home, name))
+        code, out, err = run_cli(["codex", "mcp", "list", "--json", "--disable", "apps", "--disable", "plugins"],
+                                 "", cwd=cwd, timeout=CODEX_PREFLIGHT_TIMEOUT, env={**env, "CODEX_HOME": home})
+    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
         raise CodexConfigError(f"`codex mcp list` could not run: {short(e, 200)}")
     finally:
-        shutil.rmtree(home, ignore_errors=True)
-    if r.returncode != 0:
-        raise CodexConfigError(f"`codex mcp list` failed (exit {r.returncode}): {short(r.stderr or r.stdout, 200)}")
+        shutil.rmtree(home, ignore_errors=True)       # removes the symlinks, never their targets
+    if code != 0:
+        raise CodexConfigError(f"`codex mcp list` failed (exit {code}): {short(err or out, 200)}")
     try:
-        servers = json.loads(r.stdout)
+        servers = json.loads(out)
     except ValueError:
         servers = None
     if not isinstance(servers, list) or not all(isinstance(s, dict) for s in servers):
-        raise CodexConfigError(f"`codex mcp list --json` printed no list of servers: {short(r.stdout, 200)}")
+        raise CodexConfigError(f"`codex mcp list --json` printed no list of servers: {short(out, 200)}")
     return [str(s.get("name") or "?") for s in servers]
 
 

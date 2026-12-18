@@ -3292,10 +3292,9 @@ class ReadOnlyModel(unittest.TestCase):
 
 class CodexMcpPreflight(unittest.TestCase):
     """codex_mcp_servers, the listing behind run_model's Codex preflight (issue #127). `codex mcp list` takes no
-    --ignore-user-config, so it runs with CODEX_HOME at a new empty directory: only the system, managed and MDM
-    layers remain. subprocess.run is faked with codex-cli 0.178.0's real output; the PR for #127 records the check
-    against the real CLI."""
-    ENV = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "CODEX_HOME": "/nonexistent/.codex"}
+    --ignore-user-config, so it runs with CODEX_HOME at a new directory holding only links to the login: every layer
+    but the user's remains, cloud-managed config included. run_cli is faked with codex-cli 0.178.0's real output;
+    the PR for #127 records the check against the real CLI."""
     # one server as `codex mcp list --json` prints it (codex-cli 0.178.0), from a planted system layer
     PLANTED = [{"name": "planted", "enabled": True, "disabled_reason": None,
                 "transport": {"type": "stdio", "command": "/usr/bin/true", "args": [], "env": None, "env_vars": [],
@@ -3305,60 +3304,87 @@ class CodexMcpPreflight(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        self.real = Path(self.tmp.name, "codex-home")          # the user's CODEX_HOME
+        self.real.mkdir()
+        (self.real / "auth.json").write_text('{"login": "kept"}')
+        (self.real / "auth.lock").write_text("")
+        (self.real / "config.toml").write_text('[mcp_servers.user]\ncommand = "/usr/bin/false"\n')
+        self.env = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "CODEX_HOME": str(self.real)}
         self.calls, self.result = [], (0, "[]", "")
 
-        def fake_run(cmd, **kw):
-            home = kw["env"]["CODEX_HOME"]
-            self.calls.append({"cmd": list(cmd), "kw": kw, "home": home, "home_empty": os.listdir(home) == []})
+        def fake_cli(cmd, stdin, cwd=None, timeout=None, env=None):
+            home = Path(env["CODEX_HOME"])
+            self.calls.append({"cmd": list(cmd), "stdin": stdin, "cwd": cwd, "timeout": timeout, "env": env,
+                               "home": home, "listing": sorted(os.listdir(home)),
+                               "links": {n: os.readlink(home / n) for n in os.listdir(home)
+                                         if (home / n).is_symlink()}})
             if isinstance(self.result, BaseException):
                 raise self.result
-            code, out, err = self.result
-            return subprocess.CompletedProcess(cmd, code, out, err)
-        patcher = mock.patch.object(iwb.subprocess, "run", fake_run)
+            return self.result
+        patcher = mock.patch.object(iwb, "run_cli", fake_cli)
         patcher.start()
         self.addCleanup(patcher.stop)
 
     def servers(self):
-        return iwb.codex_mcp_servers(dict(self.ENV), self.tmp.name)
+        return iwb.codex_mcp_servers(dict(self.env), self.tmp.name)
 
     def test_no_servers(self):
         self.assertEqual(self.servers(), [])
         (call,) = self.calls
         self.assertEqual(call["cmd"], ["codex", "mcp", "list", "--json", "--disable", "apps", "--disable", "plugins"])
-        kw = call["kw"]
-        self.assertEqual(kw["cwd"], self.tmp.name)
-        self.assertEqual(kw["stdin"], subprocess.DEVNULL)
-        self.assertEqual(kw["timeout"], iwb.CODEX_PREFLIGHT_TIMEOUT)
-        # the user's CODEX_HOME is replaced by a new empty directory, removed afterwards; the rest is unchanged
-        self.assertNotEqual(call["home"], self.ENV["CODEX_HOME"])
-        self.assertTrue(call["home_empty"])
-        self.assertFalse(os.path.exists(call["home"]))
-        self.assertEqual({k: v for k, v in kw["env"].items() if k != "CODEX_HOME"},
-                         {k: v for k, v in self.ENV.items() if k != "CODEX_HOME"})
+        self.assertEqual(call["cwd"], self.tmp.name)
+        self.assertEqual(call["stdin"], "")
+        self.assertEqual(call["timeout"], iwb.CODEX_PREFLIGHT_TIMEOUT)
+        # a new CODEX_HOME with the login linked in, and no config.toml; the rest of the environment is unchanged
+        self.assertNotEqual(call["home"], self.real)
+        self.assertEqual(call["listing"], ["auth.json", "auth.lock"])
+        self.assertEqual(call["links"], {"auth.json": str(self.real / "auth.json"),
+                                         "auth.lock": str(self.real / "auth.lock")})
+        self.assertEqual({k: v for k, v in call["env"].items() if k != "CODEX_HOME"},
+                         {k: v for k, v in self.env.items() if k != "CODEX_HOME"})
+        # the probe home is removed, the login it linked to is not
+        self.assertFalse(call["home"].exists())
+        self.assertEqual((self.real / "auth.json").read_text(), '{"login": "kept"}')
+        self.assertTrue((self.real / "auth.lock").exists())
+
+    def test_no_login_links_nothing(self):
+        (self.real / "auth.json").unlink()
+        (self.real / "auth.lock").unlink()
+        self.servers()
+        self.assertEqual(self.calls[0]["listing"], [])
+
+    def test_default_codex_home_is_under_home(self):
+        home = Path(self.tmp.name, "user")
+        (home / ".codex").mkdir(parents=True)
+        (home / ".codex" / "auth.json").write_text("{}")
+        self.env = {"PATH": "/usr/bin:/bin", "HOME": str(home)}
+        self.servers()
+        self.assertEqual(self.calls[0]["links"], {"auth.json": str(home / ".codex" / "auth.json")})
 
     def test_planted_system_layer_server_is_listed_and_refused(self):
         self.result = (0, json.dumps(self.PLANTED), "")
         self.assertEqual(self.servers(), ["planted"])
         with self.assertRaises(iwb.CodexConfigError) as e:
-            iwb.codex_preflight(dict(self.ENV), self.tmp.name)
+            iwb.codex_preflight(dict(self.env), self.tmp.name)
         self.assertIn("(planted)", str(e.exception))
 
     def test_a_disabled_server_still_refuses(self):
         # fail closed: a server switched off in one layer can be switched on in another
         self.result = (0, json.dumps([{**self.PLANTED[0], "enabled": False}]), "")
         with self.assertRaises(iwb.CodexConfigError):
-            iwb.codex_preflight(dict(self.ENV), self.tmp.name)
+            iwb.codex_preflight(dict(self.env), self.tmp.name)
 
     def test_every_failure_refuses(self):
         for result in ((1, "", "error: invalid config"), (0, "", ""), (0, "not json", ""), (0, "{}", ""),
                        (0, '["planted"]', ""), (0, "null", ""),
-                       subprocess.TimeoutExpired(["codex"], 60), FileNotFoundError("codex")):
+                       RuntimeError("codex timed out after 1 minutes"), FileNotFoundError("codex")):
             with self.subTest(result=result):
                 self.calls.clear()
                 self.result = result
                 with self.assertRaises(iwb.CodexConfigError):
                     self.servers()
-                self.assertFalse(os.path.exists(self.calls[0]["home"]))
+                self.assertFalse(self.calls[0]["home"].exists())
+                self.assertTrue((self.real / "auth.json").exists())
 
     def test_token_shaped_output_is_redacted(self):
         self.result = (1, "", "error: ghp_" + "a" * 36)
