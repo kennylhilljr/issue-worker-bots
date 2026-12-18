@@ -779,11 +779,18 @@ def clone_consumer(args, url, dest, env, timeout, label):
     return commit
 
 
-def shared_skills_blocked(entry, bot, repo, number, title, marker, step, err):
-    """A failed submodule check stops the step with its reason on the issue (bot:blocked) and in the run log, since
-    a retry on the same default branch would fail the same way. Removing bot:blocked starts again from analysis."""
-    url = post(bot, repo, number, f"{marker}\n{step} stopped: {err}. The `.agents/skills/shared` submodule must "
-               f"point at `{CATALOG_URL}` and be pinned to a commit with `catalog.json`. Remove `bot:blocked` to "
+def step_blocked(entry, bot, repo, number, title, marker, step, err):
+    """A failed submodule check (SharedSkillsError) or Codex preflight (CodexConfigError) stops the step with its
+    reason on the issue (bot:blocked) and in the run log, since a retry would fail the same way. Removing
+    bot:blocked starts again from analysis."""
+    if isinstance(err, CodexConfigError):
+        fix = ("Read-only Codex runs refuse MCP servers from a system or managed Codex config (such as "
+               "`/etc/codex/config.toml`), and need a preflight that can list them signed in with "
+               "`$CODEX_HOME/auth.json`; fix that on the host that runs iwb.")
+    else:
+        fix = (f"The `.agents/skills/shared` submodule must point at `{CATALOG_URL}` and be pinned to a commit "
+               f"with `catalog.json`.")
+    url = post(bot, repo, number, f"{marker}\n{step} stopped: {err}. {fix} Remove `bot:blocked` to "
                f"start again from analysis.", "bot:blocked")
     entry["blocked"] = True
     attention(bot, f"blocked: {repo}#{number}", {"url": url, "title": title, "problem": str(err)})
@@ -810,11 +817,70 @@ MODEL_TIMEOUT = 1800       # seconds for one analysis or approval call
 CODEX_THREAD_STORE = 'experimental_thread_store={type="in_memory", id="iwb"}'   # see run_model
 # Read-only Codex runs load nothing from $CODEX_HOME/config.toml (its MCP servers, plugins and settings); auth.json
 # still logs in. web search and the account's Codex apps are on by default, so they are turned off too: MCP servers,
-# apps and web search run outside the -s read-only sandbox. A system or managed Codex config layer (none on this
-# host) is still loaded: --ignore-user-config skips only the user's file, and -c mcp_servers={} merges, not
-# replaces. An unknown flag, -c key or feature fails the run, so a Codex without these controls never runs
-# unrestricted (codex-cli 0.178.0, issue #117).
+# apps and web search run outside the -s read-only sandbox. A system or managed Codex config layer is still
+# loaded: --ignore-user-config skips only the user's file, and -c mcp_servers={} merges, not replaces, so
+# codex_preflight refuses the run if such a layer defines an MCP server (#127). An unknown flag, -c key or
+# feature fails the run, so a Codex without these controls never runs unrestricted (codex-cli 0.178.0, issue #117).
 CODEX_ISOLATION = ("--ignore-user-config", "-c", 'web_search="disabled"', "--disable", "apps", "--disable", "plugins")
+CODEX_PREFLIGHT_TIMEOUT = 60
+
+
+class CodexConfigError(RuntimeError):
+    """A read-only Codex run was refused before it started: Codex's config outside $CODEX_HOME defines MCP servers,
+    or they could not be listed. The step stops with bot:blocked (see step_blocked): a retry fails the same way."""
+
+
+def codex_mcp_servers(env, cwd):
+    """Names of the MCP servers a `codex exec --ignore-user-config` run in `cwd` would load: those from every config
+    layer but the user's (a system /etc/codex/config.toml, managed_config.toml, an MDM profile, cloud-managed config
+    for the signed-in workspace). `codex mcp list` takes no --ignore-user-config, so it runs with CODEX_HOME set to a
+    new directory holding only symlinks to the login (auth.json, and auth.lock, dangling if Codex hasn't made it
+    yet, so a token refresh is serialized with other runs; Codex writes through a credential symlink to its target),
+    with CODEX_ISOLATION's feature flags. Cloud-managed config needs the login, so the probe must be signed in
+    (`codex login status`): a login it can't see, such as one kept only in the keyring under the real home's key,
+    refuses the run. Both run through run_cli, so a timeout kills Codex's whole process group. Raises
+    CodexConfigError when either fails or the list isn't the JSON list it prints (codex-cli 0.178.0: [] with no
+    servers, else objects with a "name"), so an unreadable config never passes."""
+    real = Path(env.get("CODEX_HOME") or Path(env.get("HOME") or Path.home(), ".codex"))
+    home = None
+    try:
+        home = tempfile.mkdtemp(prefix="iwb-codex-home-")
+        probe = {**env, "CODEX_HOME": home}
+        if (real / "auth.json").is_file():
+            for name in ("auth.json", "auth.lock"):
+                os.symlink(real / name, Path(home, name))
+        code, out, err = run_cli(["codex", "login", "status"], "", cwd=cwd, timeout=CODEX_PREFLIGHT_TIMEOUT,
+                                 env=probe)
+        if code != 0:
+            raise CodexConfigError(f"the preflight is not signed in to Codex with {real / 'auth.json'} "
+                                   f"(exit {code}: {short(err or out, 100)}), so it can't see cloud-managed config")
+        code, out, err = run_cli(["codex", "mcp", "list", "--json", "--disable", "apps", "--disable", "plugins"],
+                                 "", cwd=cwd, timeout=CODEX_PREFLIGHT_TIMEOUT, env=probe)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+        if isinstance(e, CodexConfigError):
+            raise
+        raise CodexConfigError(f"`codex mcp list` could not run: {short(e, 200)}")
+    finally:
+        if home:
+            shutil.rmtree(home, ignore_errors=True)   # removes the symlinks, never their targets
+    if code != 0:
+        raise CodexConfigError(f"`codex mcp list` failed (exit {code}): {short(err or out, 200)}")
+    try:
+        servers = json.loads(out)
+    except ValueError:
+        servers = None
+    if not isinstance(servers, list) or not all(isinstance(s, dict) for s in servers):
+        raise CodexConfigError(f"`codex mcp list --json` printed no list of servers: {short(out, 200)}")
+    return [str(s.get("name") or "?") for s in servers]
+
+
+def codex_preflight(env, cwd):
+    """Refuse a read-only Codex run that would load any MCP server (issue #127): they run outside -s read-only, and
+    CODEX_ISOLATION removes only the user's. Raises CodexConfigError; returns None when there are none."""
+    names = codex_mcp_servers(env, cwd)
+    if names:
+        raise CodexConfigError(f"Codex config outside $CODEX_HOME defines MCP servers ({short(', '.join(names), 200)}), "
+                               f"which would run outside the read-only sandbox")
 
 
 def run_cli(cmd, stdin, cwd=None, timeout=MODEL_TIMEOUT, env=None):
@@ -848,7 +914,8 @@ def run_model(agent, prompt, stdin, cwd, model=None):
     Claude Code gets only the built-in tools Read, Grep, Glob and Agent (`--tools`) and runs no hooks at all
     (`disableAllHooks`), so neither EnterWorktree nor a user plugin hook can change the clone (issue #116).
     Codex gets CODEX_ISOLATION: none of the user's MCP servers or plugins, and no Codex apps or web search, which run
-    outside its sandbox (issue #117); its login still comes from CODEX_HOME."""
+    outside its sandbox (issue #117); its login still comes from CODEX_HOME. Before it starts, codex_preflight
+    refuses the run (CodexConfigError) if any other config layer defines an MCP server (issue #127)."""
     m = model or analysis_model(agent)
     env = drive_env()
     if agent == "claude":
@@ -871,6 +938,7 @@ def run_model(agent, prompt, stdin, cwd, model=None):
         cmd = ["codex", "exec", "-m", m["model"], "-c", f'model_reasoning_effort="{m["effort"]}"', "-s", "read-only",
                "--disable", "hooks", "--enable", "multi_agent_v2", "-c", CODEX_THREAD_STORE, *CODEX_ISOLATION,
                "--skip-git-repo-check", "-C", cwd, "-o", str(outfile), prompt]
+        codex_preflight(env, cwd)        # no MCP server from a system or managed config layer (#127)
         code, stdout, stderr = run_cli(cmd, stdin, env=env)
         out = outfile.read_text() if outfile.exists() else ""
     if code != 0 or not out.strip():
@@ -1356,9 +1424,9 @@ def finish_analyses(jobs, results, dry_run):
 def finish_analysis(job, answer, err, dry_run):
     key, entry, repo, number, issue = job["key"], job["entry"], job["repo"], job["number"], job["issue"]
     digest, replan_at, bot, model = job["digest"], job["replan_at"], job["bot"], job["model"]
-    if isinstance(err, SharedSkillsError):          # no retry cooldown: removing bot:blocked starts again at once
+    if isinstance(err, (SharedSkillsError, CodexConfigError)):   # no retry cooldown: removing bot:blocked restarts
         if not dry_run:
-            shared_skills_blocked(entry, bot, repo, number, issue["title"], A_MARKER, "Analysis", err)
+            step_blocked(entry, bot, repo, number, issue["title"], A_MARKER, "Analysis", err)
         return
     if isinstance(err, (RuntimeError, subprocess.SubprocessError, SystemExit)):
         entry["analysis_failed_at"] = time.time()
@@ -2231,9 +2299,9 @@ def cmd_approve(dry_run=False, limit=APPROVE_LIMIT, only=None, repo_filter=None)
                      "changes": list(v.get("changes", [])) + [
                          f"Unit {uid}: added acceptance {c!r} dropped ({why}); replace it with one that meets the "
                          f"orchestrator's rules" for uid, c, why in dropped]}
-        except SharedSkillsError as e:
+        except (SharedSkillsError, CodexConfigError) as e:
             if not dry_run:
-                shared_skills_blocked(entry, worker, repo, number, issue["title"], P_MARKER, "Approval", e)
+                step_blocked(entry, worker, repo, number, issue["title"], P_MARKER, "Approval", e)
             continue
         except (RuntimeError, subprocess.SubprocessError, SystemExit, ValueError) as e:
             entry["approval_failed_at"] = time.time()
@@ -2446,12 +2514,17 @@ def scan_locked(repo, conf, *, manual, force, dry_run):
     except (RuntimeError, subprocess.SubprocessError, SystemExit, OSError) as e:
         record["failed_at"] = now
         log(f"scan {repo}: failed, will retry in an hour: {short(e, 300)}")
+        if isinstance(e, CodexConfigError):     # no issue to block: Kenny hears of it, once until a scan runs
+            if not record.get("codex_blocked") and not dry_run:
+                attention(WORKERS[agent], f"blocked: scan {repo}", {"problem": short(e, 300)})
+            record["codex_blocked"] = True
         if not dry_run:
             save_state(state, since)
         return 1
     finally:
         if work:
             shutil.rmtree(work, ignore_errors=True)
+    record.pop("codex_blocked", None)
     if found is None:
         record.pop("failed_at", None)
         record["next_eligible_at"] = now + interval * 86400
