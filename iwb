@@ -65,7 +65,7 @@
 Sign-in, tokens and repository lists come from prbot (PRBOT_PATH, default ../pr-review-bots/prbot).
 """
 import base64, calendar, copy, datetime, hashlib, importlib.util, json, os, posixpath, pwd, re, shlex, shutil, signal, stat, \
-    subprocess, sys, tempfile, time
+    subprocess, sys, tempfile, time, traceback
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
@@ -106,11 +106,55 @@ OUTCOME_RANK = {"held": 1, "waiting": 2, "deferred": 3, "failed": 4, "rejected":
 SPENT = {"intake": 0, "analyze": 0, "approve": 0, "code": 0}
 
 
-def mark(key, outcome, msg=None):
+def mark(key, outcome, msg=None, step=None, entry=None):
+    """Record the outcome of a step for an issue and log `msg`. A failure that says why (and a deferral from a
+    step that names itself) also becomes one line of events.jsonl; `entry` adds its attempt and duration."""
     if OUTCOME_RANK[outcome] > OUTCOME_RANK.get(OUTCOME.get(key), 0):
         OUTCOME[key] = outcome
     if msg:
         log(f"{key}: {msg}")
+        if outcome in ("failed", "rejected") or outcome == "deferred" and step:
+            record_event(key, step, outcome, entry)
+
+
+EVENT_LOG_ERROR = []        # the first write error of the process, so a broken disk is logged once, not every line
+
+
+def events_path():
+    return WORK_DIR / "events.jsonl"
+
+
+def record_event(key, step, outcome, entry=None, runner=None, cost_usd=None, attempt=None, now=None):
+    """Append one JSON line to events.jsonl under WORK_DIR for a transition: ts, key, step, outcome, duration_s
+    (since this entry's previous event, or its pick-up; null when unknown), runner, cost_usd (null unless the
+    entry's work records one), attempt (the try number: fail_count for a failure, one more for anything else).
+    Never raises into the caller: a write error is logged once and the pass goes on. Sets entry["last_event_at"]."""
+    try:
+        now = time.time() if now is None else now
+        e = entry if isinstance(entry, dict) else {}
+        w = e.get("work") if isinstance(e.get("work"), dict) else {}
+        num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+        prev = e.get("last_event_at") if num(e.get("last_event_at")) else e.get("picked_up_at")
+        fails = e.get("fail_count") if isinstance(e.get("fail_count"), int) else 0
+        cost = cost_usd if num(cost_usd) else (w.get("cost_usd") if num(w.get("cost_usd")) else None)
+        line = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)), "key": key, "step": step,
+                "outcome": outcome, "duration_s": round(now - prev, 1) if num(prev) and now >= prev else None,
+                "runner": runner or w.get("runner") or e.get("agent"), "cost_usd": cost,
+                "attempt": attempt if attempt is not None else (max(fails, 1) if outcome in ("failed", "deferred")
+                                                                else fails + 1)}
+        path = events_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, (json.dumps(line, separators=(",", ":")) + "\n").encode())    # one write: lines never mix
+        finally:
+            os.close(fd)
+        if isinstance(entry, dict):
+            entry["last_event_at"] = now
+    except Exception as err:
+        if not EVENT_LOG_ERROR:
+            EVENT_LOG_ERROR.append(err)
+            log(f"{key}: could not write {events_path()}: {type(err).__name__}: {str(err)[:200]}")
 
 
 def parse_state_file():
@@ -246,8 +290,41 @@ def open_issues(repo):
                     "--jq", ".[] | select(.pull_request | not)"])
 
 
-def label_added_by(repo, number, label):
-    """Login of whoever most recently added this label, read from the issue's history."""
+LABEL_CACHE_MIN_AGE = 120     # seconds an issue must have been unchanged before who-labeled-it is cached
+LABEL_CACHE_KEEP = 30 * 86400
+
+
+def label_added_by(repo, number, label, cache=None, stamp=None):
+    """Login of whoever most recently added this label, read from the issue's history. With `cache` (a dict that
+    outlives the pass, state["_label_actor"]) and `stamp` (the issue's updated_at, which GitHub moves whenever a
+    label changes), the answer is kept per repo#n and reused while the stamp is the same, so an issue that stays
+    refused costs no request on later passes. An issue changed in the last LABEL_CACHE_MIN_AGE seconds is never
+    cached: a label added in the same second as the read could be missed."""
+    ck = f"{repo}#{number}:{label}"
+    usable = cache is not None and isinstance(stamp, str)
+    if usable:
+        hit = cache.get(ck)
+        if isinstance(hit, dict) and hit.get("at") == stamp and "who" in hit:
+            return hit["who"]
+    who = fetch_label_actor(repo, number, label)
+    if usable:
+        try:
+            old_enough = time.time() - iso_epoch(stamp) >= LABEL_CACHE_MIN_AGE
+        except ValueError:
+            old_enough = False
+        if old_enough:
+            cache[ck] = {"at": stamp, "who": who, "seen": time.time()}
+    return who
+
+
+def prune_label_cache(cache, now=None):
+    """Drop cached entries not used for LABEL_CACHE_KEEP seconds."""
+    now = now or time.time()
+    for ck in [k for k, v in cache.items() if not isinstance(v, dict) or now - v.get("seen", 0) > LABEL_CACHE_KEEP]:
+        del cache[ck]
+
+
+def fetch_label_actor(repo, number, label):
     events = gh_json(["api", f"repos/{repo}/issues/{number}/events?per_page=100", "--paginate",
                       "--jq", '.[] | select(.event == "labeled") | {label: .label.name, actor: .actor.login}'])
     who = [e["actor"] for e in events if e["label"] == label]
@@ -266,10 +343,12 @@ def trusted_openers(owner):
     return {owner, *extra}
 
 
-def qualifies(repo, issue, owner, bot_logins=()):
+def qualifies(repo, issue, owner, bot_logins=(), trusted=None, refused=None, label_cache=None):
     """(True, reason) if the bots may work on this issue, else (False, reason). Only the owner can add bot:work.
     An issue a worker bot opened (one `iwb scan` filed, labeled bot:proposed) waits for the owner's bot:work, even
-    when its opener is listed in trusted_openers."""
+    when its opener is listed in trusted_openers. `trusted` is trusted_openers(owner) when the caller loaded it once
+    for the pass. `refused`, a dict, counts by login the issues refused as untrusted (the opener, or whoever added
+    bot:work). `label_cache`: see label_added_by."""
     labels = {l["name"] for l in issue.get("labels", [])}
     if "bot:skip" in labels or "bot:stop" in labels:
         return False, "labeled bot:skip or bot:stop"
@@ -279,13 +358,18 @@ def qualifies(repo, issue, owner, bot_logins=()):
     proposed = PROPOSED[0] in labels or opener in bot_logins
     if proposed and "bot:work" not in labels:
         return False, f"proposed by {opener}; waits for {owner} to add bot:work"
-    if opener in trusted_openers(owner) and not proposed:
+    if opener in (trusted_openers(owner) if trusted is None else trusted) and not proposed:
         return True, f"opened by {opener}"
     if "bot:work" in labels:
-        who = label_added_by(repo, issue["number"], "bot:work")
+        who = label_added_by(repo, issue["number"], "bot:work") if label_cache is None else \
+            label_added_by(repo, issue["number"], "bot:work", label_cache, issue.get("updated_at"))
         if who == owner:
             return True, f"bot:work added by {owner}"
+        if refused is not None:
+            refused[who or "unknown"] = refused.get(who or "unknown", 0) + 1
         return False, f"bot:work added by {who or 'unknown'}, not {owner}"
+    if refused is not None:
+        refused[opener] = refused.get(opener, 0) + 1
     return False, f"opened by {issue['user']['login']}, not {owner}"
 
 
@@ -331,6 +415,28 @@ def queued_issues(repo, only):
     return found
 
 
+def report_untrusted(state, refused, bot, dry_run):
+    """Log one line counting the issues this pass refused as untrusted, by login, and alert once per bot-shaped
+    login (a name ending in [bot]) that was refused: the guard is state["_untrusted_alerted"], so a bot that keeps
+    opening issues is reported on its first one only. A dry run alerts and records nothing."""
+    if not refused:
+        return
+    total = sum(refused.values())
+    log(f"intake refused {total} issue{'s' if total != 1 else ''} as untrusted: "
+        + ", ".join(f"{login} ({n})" for login, n in sorted(refused.items())))
+    if dry_run:
+        return
+    done = state.get("_untrusted_alerted") if isinstance(state.get("_untrusted_alerted"), dict) else {}
+    new = sorted(l for l in refused if l.endswith("[bot]") and l not in done)
+    for login in new:
+        attention(bot, f"untrusted bot login refused: {login}",
+                  {"login": login, "issues": refused[login],
+                   "fix": 'add the login to "trusted_openers" in config.json if it should be picked up'})
+        done[login] = time.time()
+    if new:
+        state["_untrusted_alerted"] = done
+
+
 def cmd_intake(dry_run=False, baseline=False, limit=LIMIT, only=None, repo_filter=None, listed=None):
     """`only`: a set of "owner/repo#n" keys to look at instead of every open issue (tick --from-queue).
     `listed`: a dict this pass fills with repository -> whether its issues could be read (a sweep's own record)."""
@@ -345,6 +451,9 @@ def cmd_intake(dry_run=False, baseline=False, limit=LIMIT, only=None, repo_filte
     owner = cfg[bots[0]]["owner"]
     bot_logins = {cfg[b]["slug"] + "[bot]" for b in bots}
     installed = {b: prbot.installed_repos(b) for b in bots}
+    trusted = trusted_openers(owner)          # config.json is read once for the whole pass
+    label_cache = state.get("_label_actor") if isinstance(state.get("_label_actor"), dict) else {}
+    refused = {}                              # login -> issues refused as untrusted in this pass
     picked = 0
     repos = set().union(*installed.values())
     if only is not None:
@@ -373,7 +482,7 @@ def cmd_intake(dry_run=False, baseline=False, limit=LIMIT, only=None, repo_filte
                 log(f"{key}: marked as seen; it will not be picked up")
                 continue
             try:
-                ok, reason = qualifies(repo, issue, owner, bot_logins)
+                ok, reason = qualifies(repo, issue, owner, bot_logins, trusted, refused, label_cache)
                 if not ok:
                     continue
                 if already_commented(repo, issue["number"], bot_logins):
@@ -402,8 +511,15 @@ def cmd_intake(dry_run=False, baseline=False, limit=LIMIT, only=None, repo_filte
                 continue
             state[key] = {"agent": agent, "picked_up_at": time.time(), "comment": url}
             state["_last_agent"] = agent
+            record_event(key, "intake", "picked-up", state[key])
             log(f"{key}: picked up by {WORKERS[agent]}-gh ({reason}) {url}")
+    report_untrusted(state, refused, bots[0], dry_run)
     if not dry_run:
+        prune_label_cache(label_cache)
+        if label_cache:
+            state["_label_actor"] = label_cache
+        else:
+            state.pop("_label_actor", None)
         save_state(state, since)
     log(f"pass done: {picked} issue{'s' if picked != 1 else ''} {'would be ' if dry_run else ''}picked up")
     return 0
@@ -469,6 +585,10 @@ no more. Merge their findings into your single final answer, in the format below
      is clearly small enough for less.
    Copy this unit shape exactly:
 {example}
+   When the issue has task-list checkboxes ("- [ ] ..."), the plan also needs "criteria": one object per
+   unchecked checkbox, with "text" (the checkbox's own words) and "covered_by_unit" (the id of the unit whose
+   acceptance commands show it is met). A plan that leaves a checkbox with no unit is rejected: add a unit for
+   it, or ask a question instead. Leave "criteria" out when the issue has no checkboxes.
 
 Answer with one JSON object in a ```json fenced block and nothing after it:
 {{"decision": "no_change", "summary": "why no code change is needed"}}
@@ -476,6 +596,9 @@ or
 {{"decision": "questions", "summary": "one paragraph", "questions": ["..."]}}
 or
 {{"decision": "plan", "summary": "one paragraph", "units": [ ... ]}}
+or, when the issue has checkboxes,
+{{"decision": "plan", "summary": "one paragraph", "units": [ ... ],
+ "criteria": [{{"text": "the checkbox text", "covered_by_unit": "unit id"}}]}}
 """
 
 EXAMPLE_UNIT = {
@@ -946,6 +1069,33 @@ def run_model(agent, prompt, stdin, cwd, model=None):
     return out
 
 
+CHECKBOX = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+\[ \][ \t]+(\S.*?)[ \t]*$", re.M)
+
+
+def issue_checkboxes(body):
+    """The text of each unchecked task-list item in an issue body, outside fenced code blocks."""
+    plain = re.sub(r"(?s)(```|~~~).*?(\1|\Z)", "", body or "")
+    return [m.group(1) for m in CHECKBOX.finditer(plain)]
+
+
+def criteria_problem(a, body):
+    """Why a plan leaves an issue checkbox with no unit, or None. Only an issue with checkboxes is checked: each
+    needs a criteria entry whose text matches it and whose covered_by_unit names a unit of the plan."""
+    boxes = issue_checkboxes(body)
+    if not boxes:
+        return None
+    norm = lambda t: re.sub(r"[^a-z0-9]+", " ", str(t).lower()).strip()
+    ids = {u["id"] for u in a["units"]}
+    criteria = a.get("criteria")
+    good = [norm(c["text"]) for c in criteria if isinstance(c, dict) and isinstance(c.get("text"), str)
+            and norm(c["text"]) and c.get("covered_by_unit") in ids] if isinstance(criteria, list) else []
+    left = [b for b in boxes if not any(norm(b) in t or t in norm(b) for t in good)]
+    if left:
+        return ("the issue has checkboxes that no unit covers (give each a criteria entry with text and "
+                "covered_by_unit naming a unit): " + "; ".join(short(b, 80) for b in left[:5]))
+    return None
+
+
 def parse_answer(text):
     """The answer as a dict, or raises ValueError with the reason it is unusable."""
     blocks = re.findall(r"```json\s*([\[{].*?[\]}])\s*```", text, re.S)
@@ -1235,7 +1385,12 @@ def analyze_one(job):
                                         pending=REVISION_PENDING_NOTE if job.get("revision_pending") else "")
         raw = run_model(job["agent"], prompt, job["text"], f"{work}/repo")
         try:
-            return parse_answer(raw)
+            a = parse_answer(raw)
+            if a.get("decision") == "plan" and read_config().get("require_criteria", True) is not False:
+                why = criteria_problem(a, (job.get("issue") or {}).get("body"))
+                if why:
+                    raise ValueError(why)
+            return a
         except ValueError:
             raise
         except Exception as e:
@@ -1287,7 +1442,7 @@ def cmd_analyze(dry_run=False, limit=None, only=None, repo_filter=None):
                 or repo_filter is not None and not key.startswith(repo_filter + "#"):
             continue
         backfill_plan_at(entry)
-        if time.time() - entry.get("analysis_failed_at", 0) < RETRY_AFTER:
+        if time.time() - entry.get("analysis_failed_at", 0) < retry_delay(entry):
             mark(key, "waiting")              # the hour after a model failure; a queued event retries later
             continue
         repo, number = key.rsplit("#", 1)
@@ -1382,6 +1537,8 @@ def cmd_analyze(dry_run=False, limit=None, only=None, repo_filter=None):
                      "revision_pending": revision_pending(entry), "ran": ran})
     try:
         finish_analyses(jobs, run_parallel(analyze_one, jobs, limit), dry_run)
+        if not dry_run:
+            alert_stalled_failures(state, only)
     finally:                                  # a post failing part way never loses the answers posted before it
         if not dry_run:
             save_state(state, since)
@@ -1418,7 +1575,7 @@ def finish_analyses(jobs, results, dry_run):
             finish_analysis(job, *result, dry_run)
         except Exception as e:      # retried on the next pass, as when this crashed the whole pass
             mark(job["key"], "failed", f"analysis answer could not be posted; retrying next pass: "
-                 f"{type(e).__name__}: {short(e, 300)}")
+                 f"{crash_note(job['key'], 'analyze', e)}")
 
 
 def finish_analysis(job, answer, err, dry_run):
@@ -1429,13 +1586,13 @@ def finish_analysis(job, answer, err, dry_run):
             step_blocked(entry, bot, repo, number, issue["title"], A_MARKER, "Analysis", err)
         return
     if isinstance(err, (RuntimeError, subprocess.SubprocessError, SystemExit)):
-        entry["analysis_failed_at"] = time.time()
-        mark(key, "failed", f"analysis could not run; retrying in {RETRY_AFTER // 60} minutes: {err}")
+        delay = record_failure(key, entry, "analysis_failed_at", err)
+        mark(key, "failed", f"analysis could not run; retrying in {delay // 60} minutes: {err}", "analyze", entry)
         return
     if err is not None and not isinstance(err, ValueError):
-        entry["analysis_failed_at"] = time.time()          # was an uncaught crash of the whole pass
-        mark(key, "failed", f"analysis crashed; retrying in {RETRY_AFTER // 60} minutes: "
-             f"{type(err).__name__}: {short(err, 300)}")
+        delay = record_failure(key, entry, "analysis_failed_at", err)    # was an uncaught crash of the whole pass
+        mark(key, "failed", f"analysis crashed; retrying in {delay // 60} minutes: "
+             f"{crash_note(key, 'analyze', err)}", "analyze", entry)
         return
     now = time.time()                    # the model ran: it counts toward the analysis caps
     entry["analysis_runs"] = recent_times(entry.get("analysis_runs") or [], now) + [now]
@@ -1489,6 +1646,10 @@ def finish_analysis(job, answer, err, dry_run):
         entry["handled_at"] = replan_at
     entry["analysis"] = {"decision": answer["decision"], "at": time.time(), "model": model, "comment": url,
                          "digest": digest}
+    if isinstance(answer.get("criteria"), list):
+        entry["analysis"]["criteria"] = answer["criteria"]
+    record_event(key, "analyze", answer["decision"], entry, runner=job["agent"])
+    clear_failures(entry)
     tell_openclaw(bot, repo, number, issue["title"], slug, model, answer, url)
     log(f"{key}: posted {answer['decision']} ({label}) {url}")
 
@@ -1510,8 +1671,61 @@ def bot_login(bot):
 
 def attention(bot, reason, detail):
     """Tell OpenClaw something needs Kenny. All bots share one Slack identity, so the reason starts with the
-    worker bot's GitHub App login, e.g. "[claude-dev-gh] blocked: owner/repo#12", or [iwb] for an unknown bot."""
-    return prbot.openclaw_attention(f"[{bot_login(bot)}] {reason}", detail)
+    worker bot's GitHub App login, e.g. "[claude-dev-gh] blocked: owner/repo#12", or [iwb] for an unknown bot.
+    When prbot reports that it could not deliver (False), or raises, the event goes to ATTENTION_FALLBACK instead,
+    so no alert is lost. Returns what prbot returned (False after an exception)."""
+    full = f"[{bot_login(bot)}] {reason}"
+    try:
+        sent = prbot.openclaw_attention(full, detail)
+    except Exception as e:
+        sent, detail = False, {"detail": detail, "error": f"{type(e).__name__}: {short(e, 200)}"}
+    if sent is False:                       # None (a fake, an older prbot) is not a failure report
+        attention_fallback(full, detail)
+    return sent
+
+
+def redact(text):
+    return TRACE_TOKENISH.sub("[redacted]", text)
+
+
+def attention_fallback(reason, detail):
+    """Append an undelivered alert to ATTENTION_FALLBACK, one JSON line, token-shaped strings removed. Never raises."""
+    try:
+        line = redact(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "reason": reason,
+                                  "detail": detail, "delivered": False}, default=str, separators=(",", ":")))
+        ATTENTION_FALLBACK.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(ATTENTION_FALLBACK, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, (line + "\n").encode())
+        finally:
+            os.close(fd)
+        log(f"could not deliver the alert {short(reason, 100)}; kept in {ATTENTION_FALLBACK}")
+    except Exception as e:
+        log(f"could not deliver the alert {short(reason, 100)} nor keep it: {type(e).__name__}: {short(e, 200)}")
+
+
+def write_traceback(key, step, exc):
+    """The full traceback of an exception that a pass caught, in its own file under WORK_DIR/logs, so the log line
+    can keep a short message. Returns the path, or None when it could not be written (never raises)."""
+    try:
+        d = WORK_DIR / "logs"
+        d.mkdir(parents=True, exist_ok=True)
+        path = d / f"{utc_stamp()}-{os.getpid()}-{re.sub(r'[^A-Za-z0-9._-]', '_', key)}-{step}.log"
+        text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(fd, redact(f"{key} {step}\n{text}").encode())
+        finally:
+            os.close(fd)
+        return path
+    except Exception:
+        return None
+
+
+def crash_note(key, step, exc):
+    """`TypeName: short message`, plus where its traceback was written."""
+    path = write_traceback(key, step, exc)
+    return f"{type(exc).__name__}: {short(exc, 300)}" + (f" (traceback in {path})" if path else "")
 
 
 def tell_openclaw(bot, repo, number, title, slug, model, answer, url):
@@ -2035,6 +2249,40 @@ def red_check(units, repo_dir):
     return results
 
 
+def red_evidence(red):
+    """What the red check found, in the form the approval entry keeps and the merge gate reads: per unit whether it
+    is mechanical, and per acceptance command whether it failed (was not exit 0) on the unchanged code."""
+    return {uid: {"mechanical": bool(r.get("mechanical")),
+                  "commands": {x["command"]: x.get("exit") != 0 for x in r.get("runs", []) if x.get("command")}}
+            for uid, r in red.items()}
+
+
+def red_gate_problem(entry, runs, conf):
+    """Why the merge gate refuses for want of a test that was red at the base, or None. For each non-mechanical unit
+    of the approved plan it needs one acceptance command that failed on the unchanged code (the approval's red
+    evidence) and passes on the head (`runs`). Nothing is required of an approval that holds no red evidence
+    (approved before it was kept, or by rule with no red check), of a mechanical or documentation unit, or when
+    config.json "require_red_at_merge" is false."""
+    if (conf or {}).get("require_red_at_merge", True) is False:
+        return None
+    ap = entry.get("approval")
+    red = ap.get("red") if isinstance(ap, dict) else None
+    if not isinstance(red, dict) or not red:
+        return None
+    passing = {r.get("command") for r in runs if r.get("exit") == 0}
+    missing = []
+    for uid, rec in red.items():
+        cmds = rec.get("commands") if isinstance(rec, dict) else None
+        if not isinstance(cmds, dict) or rec.get("mechanical") is True:
+            continue
+        if not any(v is True and c in passing for c, v in cmds.items()):
+            missing.append(uid)
+    if not missing:
+        return None
+    return ("no acceptance command of " + ", ".join(f"`{u}`" for u in missing) + " both failed on the unchanged "
+            "code and passes on the head, so nothing shows the change made a difference")
+
+
 def parse_verdict(text):
     blocks = re.findall(r"```json\s*(\{.*?\})\s*```", text, re.S)
     raw = blocks[-1] if blocks else text[text.find("{"):text.rfind("}") + 1]
@@ -2221,7 +2469,7 @@ def cmd_approve(dry_run=False, limit=APPROVE_LIMIT, only=None, repo_filter=None)
             continue
         if entry.get("stale_plan"):
             continue                                   # out of date: no approval until a new analysis
-        if time.time() - entry.get("approval_failed_at", 0) < RETRY_AFTER:
+        if time.time() - entry.get("approval_failed_at", 0) < retry_delay(entry):
             mark(key, "waiting")
             continue                                   # a model failure (limit, outage) retries after an hour
         try:
@@ -2281,6 +2529,8 @@ def cmd_approve(dry_run=False, limit=APPROVE_LIMIT, only=None, repo_filter=None)
                 entry["approval"] = {"verdict": "approve", "level": "auto", "plan_digest": digest,
                                      "source_digest": digest, "approver": slug, "model": None,
                                      "at": time.time(), "comment": url}
+                record_event(key, "approve", "approve", entry, runner="rule")
+                clear_failures(entry)
                 log(f"{key}: approved by rule, no model {url}")
                 continue
             runs += 1                          # only a model review counts against the per-pass limit
@@ -2304,8 +2554,8 @@ def cmd_approve(dry_run=False, limit=APPROVE_LIMIT, only=None, repo_filter=None)
                 step_blocked(entry, worker, repo, number, issue["title"], P_MARKER, "Approval", e)
             continue
         except (RuntimeError, subprocess.SubprocessError, SystemExit, ValueError) as e:
-            entry["approval_failed_at"] = time.time()
-            mark(key, "failed", f"approval could not finish; will retry: {e}")
+            record_failure(key, entry, "approval_failed_at", e)
+            mark(key, "failed", f"approval could not finish; will retry: {e}", "approve", entry)
             continue
         finally:
             if work:
@@ -2318,12 +2568,15 @@ def cmd_approve(dry_run=False, limit=APPROVE_LIMIT, only=None, repo_filter=None)
         if dry_run:
             log(f"{key}: would post ({v['verdict']}):\n{body}")
             continue
+        record_event(key, "approve", v["verdict"], entry, runner=approver_agent)
+        clear_failures(entry)
         if v["verdict"] == "approve":
             units = apply_verdict(units, v)
             write_atomic(entry["plan_file"], json.dumps({"units": units}, indent=1) + "\n")
             url = post(reviewer, repo, number, body, "bot:approved")
             entry["approval"] = {"verdict": "approve", "level": level, "plan_digest": plan_digest(units), "source_digest": digest,
-                                 "approver": f"{slug}", "model": model["model"], "at": time.time(), "comment": url}
+                                 "approver": f"{slug}", "model": model["model"], "at": time.time(), "comment": url,
+                                 "red": red_evidence(red)}
             log(f"{key}: approved by {slug} {url}")
         elif v["verdict"] == "revise" and review_revisions(entry) < 1:
             url = post(reviewer, repo, number, body, "bot:planned")
@@ -3052,6 +3305,11 @@ TOKENISH = re.compile(r"(?i)\b(?:gh[pousr]_\w{16,}|github_pat_\w{16,}|sk-[\w-]{1
                       r"|(?:token|key|secret|password)[\"']?\s*[:=]\s*[\"']?[^\s\"']{8,}|\b[A-Za-z0-9+/_-]{32,}={0,2}")
 
 
+# TOKENISH without its last rule (any 32 or more characters of base64 alphabet), which would also eat the long
+# path and module names of a traceback.
+TRACE_TOKENISH = re.compile(TOKENISH.pattern[:TOKENISH.pattern.rindex("|\\b[A-Za-z0-9+/_-]{32,}")])
+
+
 def short(text, n=200):
     """Orchestrator output for a comment: token-shaped strings removed (prbot has no redaction helper), then cut."""
     t = TOKENISH.sub("[redacted]", " ".join(str(text).split()))
@@ -3293,6 +3551,7 @@ def block(entry, bot, repo, number, title, body, problem):
     entry["blocked"] = True
     entry["work"] = {**(entry.get("work") or {}), "status": "blocked", "at": time.time(), "comment": url,
                      "problem": problem[:300]}
+    record_event(f"{repo}#{number}", "code", "blocked", entry)
     attention(bot, f"blocked: {repo}#{number}", {"url": url, "title": title, "problem": problem[:300]})
     log(f"{repo}#{number}: blocked ({problem[:120]}) {url}")
 
@@ -3658,6 +3917,8 @@ def code_plan(key, entry, issue, state, since, ecc):
     entry.setdefault("branches", []).append({"branch": branch, "sha": sha, "run_id": run_id,
                                              "plan_digest": w["plan_digest"], "at": time.time()})
     w.update(status="pushed", default=default, pr_body=body)
+    record_event(key, "code", "pushed", entry)
+    clear_failures(entry)
     save_state(state, since)        # pushed: a retry opens the PR from this branch and never pushes again
     finish_pr(key, entry, issue, state, since)
 
@@ -3731,8 +3992,8 @@ def finish_pr(key, entry, issue, state, since):
             ready_pr(worker, repo, rec["pr"])
             rec["ready"] = True
     except RuntimeError as e:
-        entry["work_failed_at"] = time.time()
-        mark(key, "failed", f"pull request for `{w['branch']}` not finished; retrying in {RETRY_AFTER // 60} minutes: {e}")
+        delay = record_failure(key, entry, "work_failed_at", e)
+        mark(key, "failed", f"pull request for `{w['branch']}` not finished; retrying in {delay // 60} minutes: {e}", "pr", entry)
         return
     for old in entry["branches"]:
         if old is not rec and old.get("pr") and not old.get("closed"):
@@ -3748,10 +4009,12 @@ def finish_pr(key, entry, issue, state, since):
         w["comment"] = post(worker, repo, number, f"{W_MARKER}\nPull request opened and marked ready for review: "
                             f"{rec['pr']}", "bot:pr-open")
     except RuntimeError as e:       # still "pushed": the next try skips the steps above that are done
-        entry["work_failed_at"] = time.time()
-        mark(key, "failed", f"could not label the issue bot:pr-open; retrying in {RETRY_AFTER // 60} minutes: {e}")
+        delay = record_failure(key, entry, "work_failed_at", e)
+        mark(key, "failed", f"could not label the issue bot:pr-open; retrying in {delay // 60} minutes: {e}", "pr", entry)
         return
     w.update(status="pr-open", done_at=time.time())
+    record_event(key, "pr", "pr-open", entry)
+    clear_failures(entry)
 
 
 # ---------- step 5: the cross-review, one repair round, and the gated merge ----------
@@ -3817,6 +4080,152 @@ def pr_facts(repo, url):
             "checks": checks}
 
 
+STALL_REVIEW = 2 * 3600     # a PR waiting this long for the review of its head raises one alert
+STALL_CHECKS = 6 * 3600     # the same for checks still running or GitHub still working out mergeability
+STALL_FAILED = 3 * 3600     # a failed analysis or coding try that nothing has retried for this long
+
+
+RETRY_MAX = 6 * 3600        # the longest wait between retries once failures repeat
+RETRY_TRANSIENT = 600       # the first retry after a transient error (timeout, gateway, connection)
+FAIL_ALERT_AT = 5           # failures in a row (since the last success) that raise one attention alert
+TRANSIENT_RX = re.compile(r"(?i)timed? ?out|connection (?:reset|refused|aborted|error)|temporar(?:y|ily) "
+                          r"(?:unavailable|failure)|\b(?:502|503|504|529)\b|bad gateway|service unavailable|"
+                          r"gateway time-?out|overloaded|could not resolve host|network is unreachable")
+LIMIT_RX = re.compile(r"(?i)usage limit|rate limit|quota|credit balance")
+
+
+def transient_error(err):
+    """Whether a failure looks like a passing network or service fault; a usage limit never does (the quota paths
+    wait for its reset)."""
+    text = str(err or "")
+    return bool(TRANSIENT_RX.search(text)) and not LIMIT_RX.search(text)
+
+
+def retry_delay(entry):
+    """Seconds a failed step waits before its next try: RETRY_AFTER after the first failure (RETRY_TRANSIENT when it
+    looked transient), then doubling, at most RETRY_MAX. An entry with no fail_count (state written before this
+    existed) waits RETRY_AFTER, as it always did."""
+    n = entry.get("fail_count")
+    if not isinstance(n, int) or isinstance(n, bool) or n <= 0:
+        return RETRY_AFTER
+    if n == 1 and entry.get("fail_transient") is True:
+        return RETRY_TRANSIENT
+    return min(RETRY_AFTER * 2 ** (n - 1), RETRY_MAX)
+
+
+def record_failure(key, entry, field, err=None):
+    """A step failed: stamp entry[field] (the time its retry gate counts from), count the failure, and send one
+    attention alert at FAIL_ALERT_AT. Returns the delay before the next try, for the log line. Counting does not
+    touch `attempts` (the unusable-answer counter)."""
+    n = entry.get("fail_count")
+    n = (n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else 0) + 1
+    entry[field] = time.time()
+    entry["fail_count"] = n
+    if transient_error(err):
+        entry["fail_transient"] = True
+    else:
+        entry.pop("fail_transient", None)
+    if n >= FAIL_ALERT_AT and "agent" in entry:
+        stall_alert(key, entry, "failures", WORKERS[entry["agent"]], f"{n} failures in a row ({field})",
+                    {"failures": n, "field": field, "problem": short(err, 300)}, "failing")
+    return retry_delay(entry)
+
+
+def clear_failures(entry):
+    """A step succeeded: the next failure starts the backoff again."""
+    for f in ("fail_count", "fail_transient"):
+        entry.pop(f, None)
+    clear_alerted(entry, "failures")
+
+
+def alerted_once(entry, kind):
+    """True when the `kind` alert was already sent for this entry; entry["alerted_at"] is {kind: time}."""
+    return isinstance(entry.get("alerted_at"), dict) and kind in entry["alerted_at"]
+
+
+def set_alerted(entry, kind, now=None):
+    if not isinstance(entry.get("alerted_at"), dict):
+        entry["alerted_at"] = {}
+    entry["alerted_at"][kind] = now or time.time()
+
+
+def clear_alerted(entry, kind):
+    if isinstance(entry.get("alerted_at"), dict):
+        entry["alerted_at"].pop(kind, None)
+        if not entry["alerted_at"]:
+            entry.pop("alerted_at")
+
+
+def stall_alert(key, entry, kind, bot, why, detail, label="stalled"):
+    """One attention alert per stall: guarded by entry["alerted_at"][kind], which stays until the stall ends. A
+    failure to send it is logged and never reaches the pass."""
+    if alerted_once(entry, kind):
+        return False
+    set_alerted(entry, kind)
+    try:
+        attention(bot, f"{label}: {key}", {"why": short(why, 300), **detail})
+    except Exception as e:
+        log(f"{key}: could not send the stall alert: {type(e).__name__}: {short(e, 200)}")
+    return True
+
+
+def note_wait(key, entry, detail, now=None):
+    """The PR waits: record when the wait began, and alert once when it outlasts its reason's threshold
+    (STALL_REVIEW for a missing review of the head, STALL_CHECKS for checks or mergeability). No step is added."""
+    now = now or time.time()
+    began = entry.get("wait_since")
+    if not isinstance(began, (int, float)) or isinstance(began, bool):
+        entry["wait_since"] = began = now
+    limit = STALL_REVIEW if str(detail).startswith("no review") else STALL_CHECKS
+    if now - began >= limit:
+        w = entry.get("work") or {}
+        stall_alert(key, entry, "stall", WORKERS[entry["agent"]], f"the PR has waited {int((now - began) // 3600)}h: "
+                    f"{detail}", {"url": w.get("pr", ""), "since": began})
+
+
+def end_wait(entry):
+    """The PR no longer waits: forget when the wait began, so a later wait counts from its own start."""
+    entry.pop("wait_since", None)
+    clear_alerted(entry, "stall")
+
+
+def alert_stalled_failures(state, only=None, now=None):
+    """Alert once per entry whose last failed try (analysis_failed_at, or work_failed_at before a PR exists) is
+    older than STALL_FAILED (or, with a long backoff, its retry delay plus an hour) with nothing since: no analysis newer than the failure, the plan still waiting to be
+    coded. A retry that fails again refreshes the timestamp, so only a try nothing retried gets here."""
+    now = now or time.time()
+    for key, entry in state.items():
+        if key.startswith("_") or not isinstance(entry, dict) or "agent" not in entry \
+                or only is not None and key not in only or entry.get("blocked") or entry.get("closed"):
+            continue
+        limit = max(STALL_FAILED, retry_delay(entry) + 3600)    # a backed-off retry is not yet a stall
+        failed = entry.get("analysis_failed_at")
+        stuck = None
+        if isinstance(failed, (int, float)) and now - failed >= limit \
+                and (entry.get("analysis") or {}).get("at", 0) < failed:
+            stuck = ("analysis_failed_at", failed)
+        w = entry.get("work") or {}
+        failed = entry.get("work_failed_at")
+        if stuck is None and isinstance(failed, (int, float)) and now - failed >= limit \
+                and w.get("status") in (None, "approved", "in-progress", "pushed", "stopped", "quota"):
+            stuck = ("work_failed_at", failed)
+        if stuck:
+            stall_alert(key, entry, "stall_failed", WORKERS[entry["agent"]],
+                        f"the last try failed {int((now - stuck[1]) // 3600)}h ago and nothing has retried it",
+                        {"field": stuck[0], "since": stuck[1]})
+
+
+def plan_units(entry):
+    """The units whose scope the PR may touch: the approved plan's, plus the repair round's (which share the plan's
+    files). None when the plan file can't be read: the scope check then stays out of it."""
+    try:
+        units = json.loads(Path(entry["plan_file"]).read_text())["units"]
+        units = units + list((entry["work"].get("repair") or {}).get("units") or [])
+        return units if all(isinstance(u["scope"]["files"], list) for u in units) else None
+    except PLAN_ERRORS:
+        return None
+
+
 def pr_gate(entry, facts, repo, worker_login, reviewer_login):
     """What to do with a worker's open PR: ("merged" | "closed" | "wait" | "kenny", why), ("repair", (review,
     findings)), or ("accept", (review, P3 findings)) when everything but the acceptance run on the head passed."""
@@ -3849,6 +4258,10 @@ def pr_gate(entry, facts, repo, worker_login, reviewer_login):
     bad = [f for f in facts["files"] if protected(f, rules)]
     if bad:
         return "kenny", "the PR changes protected paths: " + ", ".join(f"`{f}`" for f in sorted(set(bad)))
+    units = plan_units(entry)
+    outside = scope_problems(facts["files"], units, repo) if units else []   # the files are already fetched
+    if outside:
+        return "kenny", "the PR changes files the approved plan doesn't allow: " + "; ".join(sorted(set(outside)))
     failing = [c["name"] for c in facts["checks"] if c["status"] == "completed" and c["conclusion"] not in CHECK_OK]
     if failing:
         return "kenny", "checks fail on the head: " + ", ".join(f"`{c}`" for c in failing)
@@ -3965,9 +4378,11 @@ def mark_landed(key, entry, how, sha):
     w.pop("problem", None)
     if how == "closed":
         entry["closed"] = True
+        record_event(key, "gate", "closed", entry)
         log(f"{key}: the issue was closed; leaving {w['pr']} alone")
         return
     w.update(status="merged", merge_sha=sha, merged_at=time.time())
+    record_event(key, "gate", "merged-elsewhere", entry)
     w["comment"] = post(WORKERS[entry["agent"]], repo, number, f"{W_MARKER}\n{w['pr']} was merged.", "bot:done")
     log(f"{key}: PR merged by someone else {w['pr']}")
 
@@ -3992,6 +4407,7 @@ def needs_kenny(key, entry, why):
                f"GitHub can merge it cleanly. Nothing more happens here until Kenny merges or closes it.",
                "bot:needs-kenny")
     w.update(status="needs-kenny", at=time.time(), comment=url, problem=short(why, 300))
+    record_event(key, "gate", "needs-kenny", entry)
     attention(worker, f"needs-kenny: {key}", {"url": w["pr"], "problem": short(why, 300)})
     log(f"{key}: PR waits for Kenny ({short(why, 160)}) {url}")
 
@@ -4108,6 +4524,8 @@ def repair_round(key, entry, issue, state, since, ecc, review, findings, sha, ru
     finally:
         in_use.__exit__()
     w["repair"].update(status="pushed", sha=new, done_at=time.time())
+    record_event(key, "repair", "pushed", entry)
+    clear_failures(entry)
     try:
         run_gh_as(worker, repo, ["issue", "comment", number, "-R", repo, "--body",
                                  f"{W_MARKER}\nRepair round pushed `{new[:10]}` to {w['pr']}; it merges once the "
@@ -4117,8 +4535,9 @@ def repair_round(key, entry, issue, state, since, ecc, review, findings, sha, ru
     log(f"{key}: repair round pushed {new[:10]}")
 
 
-def merge_now(key, entry, facts, review, minor, commands):
-    """Run the acceptance commands on the head, then squash-merge and label the issue bot:done."""
+def merge_now(key, entry, facts, review, minor, commands, conf=None):
+    """Run the acceptance commands on the head, then squash-merge and label the issue bot:done. Where the approval
+    kept red evidence, each non-mechanical unit also needs a command that was red at the base (red_gate_problem)."""
     repo, number = key.rsplit("#", 1)
     w, worker, pr = entry["work"], WORKERS[entry["agent"]], facts["pr"]
     try:
@@ -4143,12 +4562,17 @@ def merge_now(key, entry, facts, review, minor, commands):
         kenny_unless_landed(key, entry, f"`{short(bad['command'], 120)}` fails on the head `{pr['sha'][:10]}` (exit "
                                 f"{bad['exit']}: {short(bad['output'], 200)})")
         return
+    why = red_gate_problem(entry, runs, read_config() if conf is None else conf)
+    if why:
+        kenny_unless_landed(key, entry, why)
+        return
     done = landed(key, entry)
     if done:
         mark_landed(key, entry, *done)
         return
     merged = merge_pr(worker, repo, pr["number"], pr["sha"], pr["title"])
     w.update(status="merged", merge_sha=merged, merged_at=time.time())
+    record_event(key, "merge", "merged", entry)
     note = (" Minor (P3) findings left for later: " + "; ".join(short(t.splitlines()[0], 160) for _, t in minor)
             + ".") if minor else ""
     try:
@@ -4189,9 +4613,12 @@ def review_prs(keys, state, since, ecc, dry_run, runs, limit, conf, running=None
         if dry_run:
             log(f"{key}: PR {w['pr']}: would {action}")
             continue
+        if action != "wait":
+            end_wait(entry)
         try:
             if action == "wait":
                 log(f"{key}: PR waits: {detail}")
+                note_wait(key, entry, detail)
             elif action == "merged":
                 mark_landed(key, entry, "merged", detail)
             elif action == "issue-closed":
@@ -4211,7 +4638,7 @@ def review_prs(keys, state, since, ecc, dry_run, runs, limit, conf, running=None
                     mark(key, "waiting", f"repair round waits for a usage limit ({runner} runs it) to reset at "
                          f"{time.strftime('%Y-%m-%d %H:%M %Z', time.localtime(until))}")
                     continue
-                if time.time() - entry.get("work_failed_at", 0) < RETRY_AFTER:
+                if time.time() - entry.get("work_failed_at", 0) < retry_delay(entry):
                     mark(key, "waiting", "repair round waits an hour after its last try failed to start")
                     continue
                 busy = capacity_problem(running, repo, runner, conf)
@@ -4244,11 +4671,11 @@ def review_prs(keys, state, since, ecc, dry_run, runs, limit, conf, running=None
                     mark(key, "held", f"merge waits for the next pass (limit {MERGE_LIMIT})")
                 else:
                     merges += 1
-                    merge_now(key, entry, facts, *detail, commands)
+                    merge_now(key, entry, facts, *detail, commands, conf)
         except (RuntimeError, subprocess.SubprocessError, SystemExit, OSError) as e:
             if action == "repair":
-                entry["work_failed_at"] = time.time()
-            mark(key, "failed", f"PR step ({action}) could not run; retrying next pass: {e}")
+                record_failure(key, entry, "work_failed_at", e)
+            mark(key, "failed", f"PR step ({action}) could not run; retrying next pass: {e}", action, entry)
         save_state(state, since)
     return runs
 
@@ -4435,10 +4862,8 @@ def run_job(job, ecc=None):
             repair_round(key, entry, job["issue"], state, since, ecc or run_ecc, job["review"],
                          [tuple(f) for f in job["findings"]], job["sha"], job["runner"])
     except Exception as e:          # never leave the job to be picked again every pass
-        if isinstance(entry, dict):
-            entry["work_failed_at"] = time.time()
-        log(f"{key}: {step} could not run; retrying in {RETRY_AFTER // 60} minutes: "
-            f"{type(e).__name__}: {short(e, 300)}")
+        delay = record_failure(key, entry, "work_failed_at", e) if isinstance(entry, dict) else RETRY_AFTER
+        log(f"{key}: {step} could not run; retrying in {delay // 60} minutes: {crash_note(key, step, e)}")
     finally:
         save_state(state, since)
 
@@ -4618,7 +5043,7 @@ def cmd_code(dry_run=False, limit=None, ecc=None, only=None, review=True, intake
                 step = None if entry.get("coding_note") == ap["plan_digest"] else "note"
             elif current and w.get("status") == "in-progress":
                 step = "interrupted"
-            elif time.time() - entry.get("work_failed_at", 0) < RETRY_AFTER:
+            elif time.time() - entry.get("work_failed_at", 0) < retry_delay(entry):
                 step = None                 # the last try failed for a reason outside the plan (outage, setup)
                 mark(key, "waiting")
             elif current and w.get("status") == "pushed":
@@ -4701,8 +5126,10 @@ def cmd_code(dry_run=False, limit=None, ecc=None, only=None, review=True, intake
                 elif not inline:
                     running[key] = rec
             except (RuntimeError, subprocess.SubprocessError, SystemExit, OSError) as e:
-                entry["work_failed_at"] = time.time()
-                mark(key, "failed", f"{step} could not run; retrying in {RETRY_AFTER // 60} minutes: {e}")
+                delay = record_failure(key, entry, "work_failed_at", e)
+                mark(key, "failed", f"{step} could not run; retrying in {delay // 60} minutes: {e}", step, entry)
+        if not dry_run:
+            alert_stalled_failures(state, only)
         if review:                          # step 5, after the coding above: review, one repair round, merge
             prs = [k for k in prs_to_review(state, conf) if (only is None or k in only) and k not in running]
             runs = review_prs(prs, state, since, ecc, dry_run, runs, limit, conf, running, inline)
@@ -4750,6 +5177,7 @@ def cmd_tick():
 # Issues held back only by a per-pass limit stay for the next run, a minute later. The issue queue does intake,
 # analysis and approval; an issue that is ready to code is handed to the code queue, whose job runs the coding.
 EVENTS_ROOT = Path.home() / ".local" / "state" / "github-events"
+ATTENTION_FALLBACK = Path(os.environ.get("IWB_ATTENTION_FALLBACK", EVENTS_ROOT / "attention-fallback.jsonl"))
 QUEUE_DEFAULT = EVENTS_ROOT / "iwb"
 CODE_QUEUE_DEFAULT = EVENTS_ROOT / "iwb-code"
 QUEUE_DIR = Path(os.environ.get("IWB_QUEUE_DIR", QUEUE_DEFAULT))
@@ -4822,6 +5250,12 @@ def free_name(dest, name):
     return target
 
 
+def rejected_alert(name, why, target):
+    """One attention alert for a queue file that went to the rejected folder, with the reason: nothing else tells
+    anyone, and launchd stops looking at the file once it is gone from the queue."""
+    attention("iwb", f"queue file rejected: {name}", {"why": short(why, 300), "moved_to": str(target)})
+
+
 def move_out(f, dest, why):
     """Move a queue entry by renaming it: a file, a folder with its contents, or a symlink as the link itself (a
     rename never follows it)."""
@@ -4829,6 +5263,7 @@ def move_out(f, dest, why):
     target = free_name(dest, f.name)
     os.replace(f, target)
     log(f"queue: {f.name}: {why}; moved to {target}")
+    rejected_alert(f.name, why, target)
 
 
 def write_event(dest, name, ev, tmp_dir):
@@ -4864,6 +5299,7 @@ def defer(f, ev, deferred, rejected, why, count=True):
     f.unlink(missing_ok=True)
     if dest == rejected:
         log(f"queue: {f.name}: {why}, attempt {ev['attempts']} of {QUEUE_MAX_ATTEMPTS}; gave up, moved to {target}")
+        rejected_alert(f.name, f"{why} after {ev['attempts']} attempts", target)
     elif count:
         log(f"queue: {f.name}: {why}, attempt {ev['attempts']}; moved to {target} until the hourly tick")
     else:

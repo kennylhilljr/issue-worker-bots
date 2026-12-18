@@ -1,5 +1,5 @@
 """Tests for iwb intake. No network: GitHub reads and bot posts are faked. Run: python3 -m unittest discover -s tests"""
-import importlib.util, io, json, os, re, shlex, shutil, subprocess, sys, tempfile, threading, time, unittest
+import atexit, importlib.util, io, json, os, re, shlex, shutil, subprocess, sys, tempfile, threading, time, unittest
 from unittest import mock
 import contextlib
 from contextlib import redirect_stderr, redirect_stdout
@@ -11,6 +11,10 @@ os.environ["PRBOT_PATH"] = str(ROOT / "tests" / "prbot_stub.py")   # no ../pr-re
 loader = SourceFileLoader("iwb", str(ROOT / "iwb"))
 iwb = importlib.util.module_from_spec(importlib.util.spec_from_loader("iwb", loader))
 loader.exec_module(iwb)
+_DEFAULT_WORK = tempfile.TemporaryDirectory()      # a test that never patches iwb.WORK_DIR must not write real state
+atexit.register(_DEFAULT_WORK.cleanup)
+iwb.WORK_DIR = Path(_DEFAULT_WORK.name)
+iwb.ATTENTION_FALLBACK = Path(_DEFAULT_WORK.name, "attention-fallback.jsonl")   # likewise
 
 OWNER = "kennylhilljr"
 
@@ -359,6 +363,18 @@ class Intake(unittest.TestCase):
         self.events = {3: [("bot:work", OWNER)], 4: [("bot:work", "stranger")]}
         self.run_pass()
         self.assertEqual([n for n, _ in self.picked], [1, 3, 7])
+
+    def test_pick_up_records_picked_up_at_and_one_event(self):
+        iwb.WORK_DIR = Path(self.tmp.name, "work")
+        self.addCleanup(lambda: setattr(iwb, "WORK_DIR", Path(_DEFAULT_WORK.name)))
+        self.issues = [issue(1)]
+        before = time.time()
+        self.run_pass()
+        entry = json.loads(iwb.STATE.read_text())["kennylhilljr/demo#1"]
+        self.assertGreaterEqual(entry["picked_up_at"], before)
+        self.assertAlmostEqual(entry["last_event_at"], entry["picked_up_at"], delta=5)
+        line, = [json.loads(l) for l in iwb.events_path().read_text().splitlines()]
+        self.assertEqual((line["key"], line["step"], line["outcome"]), ("kennylhilljr/demo#1", "intake", "picked-up"))
 
     def test_trusted_openers_from_config(self):
         # real case: every open issue in Kenny's repos is opened by his own openclaw-ops-assist[bot]
@@ -1329,6 +1345,103 @@ class Analyze(unittest.TestCase):
         self.assertNotIn("analysis", self.state())
 
 
+class AnalyzeBackoff(unittest.TestCase):
+    """IWB-02: repeated failures back off, count even though `attempts` is untouched, and alert once at five."""
+    KEY = Analyze.KEY
+    setUp, tearDown, fake_gh, run_pass, state = (Analyze.setUp, Analyze.tearDown, Analyze.fake_gh, Analyze.run_pass,
+                                                  Analyze.state)
+
+    def age(self, seconds):
+        """Make the entry's last failure `seconds` old."""
+        data = json.loads(iwb.STATE.read_text())
+        data[self.KEY]["analysis_failed_at"] = time.time() - seconds
+        iwb.STATE.write_text(json.dumps(data))
+
+    def fail(self, error="boom"):
+        self.answers = [RuntimeError(error)]
+        before = len(self.prompts)
+        self.run_pass()
+        return len(self.prompts) - before
+
+    def test_delay_doubles_to_six_hours_and_never_beats_the_old_hour(self):
+        delays = [iwb.retry_delay({"fail_count": n}) for n in range(1, 9)]
+        self.assertEqual(delays, [3600, 7200, 14400, 21600, 21600, 21600, 21600, 21600])
+        self.assertEqual(iwb.retry_delay({}), iwb.RETRY_AFTER)                  # state from before fail_count
+        for junk in (0, -3, True, "2", None):
+            self.assertEqual(iwb.retry_delay({"fail_count": junk}), iwb.RETRY_AFTER)
+
+    def test_each_failure_counts_and_attempts_stays_untouched(self):
+        self.assertEqual(self.fail(), 1)
+        self.assertEqual(self.state()["fail_count"], 1)
+        self.age(3601)
+        self.assertEqual(self.fail(), 1)
+        e = self.state()
+        self.assertEqual(e["fail_count"], 2)
+        self.assertNotIn("attempts", e)
+
+    def test_second_failure_waits_two_hours(self):
+        self.fail()
+        self.age(3601)
+        self.fail()                                    # fail_count 2: now two hours
+        self.age(3601)
+        self.assertEqual(self.fail(), 0)               # an hour is no longer enough
+        self.age(7201)
+        self.assertEqual(self.fail(), 1)
+        self.assertEqual(self.state()["fail_count"], 3)
+
+    def test_first_transient_failure_retries_in_ten_minutes_then_not_faster_than_before(self):
+        self.fail("HTTP 503 service unavailable")
+        self.assertTrue(self.state()["fail_transient"])
+        self.age(300)
+        self.assertEqual(self.fail(), 0)               # not yet
+        self.age(601)
+        self.assertEqual(self.fail("HTTP 503 service unavailable"), 1)     # the short first retry
+        self.assertEqual(self.state()["fail_count"], 2)
+        self.age(3601)
+        self.assertEqual(self.fail(), 0)               # after the first retry: two hours, never faster than today
+        self.age(7201)
+        self.assertEqual(self.fail(), 1)
+
+    def test_a_usage_limit_is_not_transient(self):
+        self.assertFalse(iwb.transient_error("You've hit your usage limit; 503 from the quota service"))
+        self.assertFalse(iwb.transient_error("rate limit exceeded"))
+        self.assertTrue(iwb.transient_error("timed out after 600s"))
+        self.assertTrue(iwb.transient_error("connection reset by peer"))
+        self.fail("usage limit")
+        self.assertNotIn("fail_transient", self.state())
+        self.age(601)
+        self.assertEqual(self.fail("usage limit"), 0)  # an hour, as before
+
+    def test_one_alert_at_the_fifth_failure(self):
+        for n in range(1, 8):
+            self.age(7 * 3600)
+            self.fail()
+            alerts = [r for r, _ in self.events if r.startswith("[claude-dev-gh] failing:")]
+            self.assertEqual(len(alerts), 1 if n >= 5 else 0, n)
+        self.assertEqual(self.state()["fail_count"], 7)
+
+    def test_success_clears_the_count_and_the_alert_guard(self):
+        for _ in range(5):
+            self.age(7 * 3600)
+            self.fail()
+        self.assertIn("failures", self.state()["alerted_at"])
+        self.age(7 * 3600)
+        self.answers = [answer({"decision": "no_change", "summary": "nothing to do"})]
+        self.run_pass()
+        e = self.state()
+        for f in ("fail_count", "fail_transient", "alerted_at"):
+            self.assertNotIn(f, e)
+
+    def test_state_without_fail_count_still_retries_after_an_hour(self):
+        data = json.loads(iwb.STATE.read_text())
+        data[self.KEY]["analysis_failed_at"] = time.time() - 3500
+        iwb.STATE.write_text(json.dumps(data))
+        self.assertEqual(self.fail(), 0)
+        self.age(3601)
+        self.assertEqual(self.fail(), 1)
+        self.assertEqual(self.state()["fail_count"], 1)
+
+
 class TestCommandReply(unittest.TestCase):
     """command_reply says where a planned issue really stands, in at most two sentences, without free text."""
     REPO = "kennylhilljr/demo"
@@ -1787,6 +1900,21 @@ class Approve(unittest.TestCase):
     def run_pass(self, **kw):
         with redirect_stdout(io.StringIO()):
             iwb.cmd_approve(**kw)
+
+    def test_approval_keeps_the_red_evidence_per_command(self):
+        self.plan(code_unit("fix", cmds=["python3 -m unittest", "python3 -m unittest tests.test_app"]))
+        self.red = {"fix": {"runs": [{"command": "python3 -m unittest", "exit": 1, "output": ""},
+                                     {"command": "python3 -m unittest tests.test_app", "exit": 0, "output": ""}],
+                            "red": True, "mechanical": False, "ok": True}}
+        self.verdicts = [{"verdict": "approve", "summary": "ok"}]
+        self.run_pass()
+        self.assertEqual(self.entry()["approval"]["red"], {"fix": {"mechanical": False, "commands": {
+            "python3 -m unittest": True, "python3 -m unittest tests.test_app": False}}})
+
+    def test_an_approval_by_rule_keeps_no_red_evidence(self):
+        self.plan(code_unit("readme", files=["README.md"], cmds=["python3 -m unittest tests.test_readme"]))
+        self.run_pass()
+        self.assertNotIn("red", self.entry()["approval"])
 
     def test_docs_plan_is_approved_by_rule_with_no_model(self):
         # issue-worker-bots#2: a README update must not pay for a frontier-model review
@@ -5684,6 +5812,44 @@ class Queue(unittest.TestCase):
         self.assertEqual(self.attempts(self.rejected), [iwb.QUEUE_MAX_ATTEMPTS])
         self.assertIn("gave up", out)
 
+    def alerts(self):
+        """Reasons of the alerts sent through attention(), with prbot's channel faked."""
+        sent = []
+        saved = iwb.prbot.openclaw_attention
+        iwb.prbot.openclaw_attention = lambda r, d: sent.append((r, d)) or True
+        self.addCleanup(lambda: setattr(iwb.prbot, "openclaw_attention", saved))
+        return sent
+
+    def test_a_rejected_file_raises_one_alert_with_its_reason(self):
+        sent = self.alerts()
+        self.event(1, raw="{bad")
+        self.event(2, repo="someone/else")
+        code, _ = self.drain()
+        self.assertEqual(len(self.left(self.rejected)), 2)
+        reasons = sorted(r for r, _ in sent)
+        self.assertEqual(len(reasons), 2)
+        self.assertTrue(all(r.startswith("[iwb] queue file rejected: ") for r in reasons))
+        why = sorted(d["why"] for _, d in sent)
+        self.assertIn("not valid JSON with a repo and an issue number", why[0] + why[1])
+        self.assertIn("is not a worker repository", why[0] + why[1])
+
+    def test_giving_up_after_too_many_attempts_raises_one_alert(self):
+        sent = self.alerts()
+        f = self.event(5)
+        f.write_text(json.dumps({**json.loads(f.read_text()), "attempts": iwb.QUEUE_MAX_ATTEMPTS - 1}))
+        self.failing["intake", f"{self.REPO}#5"] = RuntimeError("down")
+        self.drain()
+        self.assertEqual(len(sent), 1)
+        self.assertIn("queue file rejected", sent[0][0])
+        self.assertIn("attempts", sent[0][1]["why"])
+
+    def test_a_deferred_file_raises_no_alert(self):
+        sent = self.alerts()
+        self.event(5)
+        self.wait.add(("analyze", f"{self.REPO}#5"))
+        self.drain()
+        self.assertEqual(sent, [])
+
     def test_name_collisions_get_a_suffix(self):
         f = self.event(5)
         self.deferred.mkdir()
@@ -6798,8 +6964,8 @@ P2_FINDING = ("- **P2 — `src/parser.py:12`: an empty line crashes `parse`.** `
 P3_FINDING = "- **P3 — `src/parser.py:30`: the docstring says list, the function returns a tuple.**"
 
 
-class AutoMerge(unittest.TestCase):
-    """Step 5: the gated merge and the one repair round. GitHub, the orchestrator and git are faked."""
+class AutoMergeFixture(unittest.TestCase):
+    """The faked GitHub, orchestrator, git and attention channel that the step 5 tests share."""
     KEY = "kennylhilljr/demo#1"
     BRANCH = "bot/1-add-retries-abc123"
     PR = "https://github.com/kennylhilljr/demo/pull/9"
@@ -6922,6 +7088,10 @@ class AutoMerge(unittest.TestCase):
         self.assertIn(why, self.posts[0][2])
         self.assertEqual(self.work()["status"], "needs-kenny")
         self.assertEqual(self.events, [f"[claude-dev-gh] needs-kenny: {self.KEY}"])
+
+
+class AutoMerge(AutoMergeFixture):
+    """Step 5: the gated merge and the one repair round. GitHub, the orchestrator and git are faked."""
 
     def test_clean_review_merges(self):
         self.run_pass()
@@ -7330,6 +7500,681 @@ class AutoMerge(unittest.TestCase):
         entry = json.loads(iwb.STATE.read_text())[self.KEY]
         self.assertFalse(iwb.needs_coding(entry))
         self.assertIsNone(iwb.needs_analysis(entry, [], {OWNER}, "x"))
+
+
+class StallAlerts(AutoMergeFixture):
+    """IWB-01: a PR that waits past its threshold, and a failed try nothing retried, raise one alert each."""
+
+    def entry(self):
+        return json.loads(iwb.STATE.read_text())[self.KEY]
+
+    def patch_entry(self, **fields):
+        data = json.loads(iwb.STATE.read_text())
+        data[self.KEY].update(fields)
+        iwb.STATE.write_text(json.dumps(data))
+
+    def stalls(self):
+        return [e for e in self.events if "stalled" in e]
+
+    def test_first_wait_records_wait_since_and_does_not_alert(self):
+        self.reviews = []
+        before = time.time()
+        self.run_pass()
+        self.assertGreaterEqual(self.entry()["wait_since"], before)
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.posts, [])
+
+    def test_wait_since_keeps_its_first_value(self):
+        self.reviews = []
+        self.patch_entry(wait_since=1234.0)
+        self.run_pass()
+        self.assertEqual(self.entry()["wait_since"], 1234.0)
+
+    def test_missing_review_alerts_once_after_two_hours(self):
+        self.reviews = []
+        self.patch_entry(wait_since=time.time() - 2 * 3600 - 60)
+        self.run_pass()
+        self.run_pass()
+        self.assertEqual(self.stalls(), [f"[claude-dev-gh] stalled: {self.KEY}"])
+        self.assertIn("stall", self.entry()["alerted_at"])
+        self.assertEqual((self.merges(), self.posts), ([], []))      # an alert only, no new step
+
+    def test_missing_review_under_two_hours_does_not_alert(self):
+        self.reviews = []
+        self.patch_entry(wait_since=time.time() - 3600)
+        self.run_pass()
+        self.assertEqual(self.events, [])
+
+    def test_running_checks_use_the_six_hour_threshold(self):
+        self.checks = [{"name": "build", "status": "in_progress", "conclusion": None}]
+        self.patch_entry(wait_since=time.time() - 3 * 3600)
+        self.run_pass()
+        self.assertEqual(self.events, [])
+        self.patch_entry(wait_since=time.time() - 6 * 3600 - 60)
+        self.run_pass()
+        self.run_pass()
+        self.assertEqual(len(self.stalls()), 1)
+
+    def test_the_end_of_a_wait_clears_the_record_so_a_later_wait_can_alert_again(self):
+        self.reviews = []
+        self.patch_entry(wait_since=time.time() - 3 * 3600)
+        self.run_pass()
+        self.assertEqual(len(self.stalls()), 1)
+        self.reviews = [review(HEAD)]
+        self.run_pass()                                              # reviewed: merges, the wait is over
+        e = self.entry()
+        self.assertNotIn("wait_since", e)
+        self.assertNotIn("alerted_at", e)
+
+    def test_repair_failures_count_back_off_and_alert_once_at_five(self):
+        self.reviews = [review(HEAD, P2_FINDING)]
+        iwb.orchestrator_drift = lambda: "the orchestrator at /x is at abc, not origin/main (def)"
+        for n in range(1, 7):
+            self.run_pass()
+            self.assertEqual(self.entry()["fail_count"], n)
+            self.patch_entry(work_failed_at=time.time() - 7 * 3600)    # past any backoff
+        self.assertEqual([e for e in self.events if "failing" in e], [f"[claude-dev-gh] failing: {self.KEY}"])
+        self.run_pass()
+        self.assertEqual(self.entry()["fail_count"], 7)
+
+    def test_a_failed_try_waits_the_backoff_not_a_fixed_hour(self):
+        self.reviews = [review(HEAD, P2_FINDING)]
+        iwb.orchestrator_drift = lambda: "the orchestrator at /x is at abc, not origin/main (def)"
+        self.run_pass()
+        self.patch_entry(work_failed_at=time.time() - 3601)
+        self.run_pass()                                              # second failure: waits two hours now
+        self.patch_entry(work_failed_at=time.time() - 3601)
+        self.run_pass()
+        self.assertEqual(self.entry()["fail_count"], 2)              # the hour-old failure did not retry
+        self.assertIn("work_failed_at", self.entry())
+
+    def test_state_without_the_new_fields_behaves_as_before(self):
+        self.run_pass()
+        self.assertEqual(self.work()["status"], "merged")
+        self.assertEqual(self.events, [])
+
+    def test_a_failing_alert_never_stops_the_pass(self):
+        def boom(r, d):
+            raise RuntimeError("channel down")
+        iwb.prbot.openclaw_attention = boom
+        self.reviews = []
+        self.patch_entry(wait_since=time.time() - 3 * 3600)
+        self.run_pass()
+        self.assertIn("alerted_at", self.entry())
+
+    def test_old_analysis_failure_alerts_once(self):
+        self.patch_entry(analysis_failed_at=time.time() - 4 * 3600, analysis={"decision": "plan", "at": 1})
+        iwb.alert_stalled_failures(json.loads(iwb.STATE.read_text()))
+        self.assertEqual(self.stalls(), [f"[claude-dev-gh] stalled: {self.KEY}"])
+
+    def test_alert_stalled_failures_is_guarded_by_alerted_at(self):
+        state = json.loads(iwb.STATE.read_text())
+        state[self.KEY]["analysis_failed_at"] = time.time() - 4 * 3600
+        state[self.KEY]["analysis"] = {"decision": "plan", "at": 1}
+        iwb.alert_stalled_failures(state)
+        iwb.alert_stalled_failures(state)
+        self.assertEqual(len(self.stalls()), 1)
+
+    def test_recent_failure_or_a_newer_analysis_does_not_alert(self):
+        state = json.loads(iwb.STATE.read_text())
+        e = state[self.KEY]
+        e["analysis_failed_at"] = time.time() - 3600
+        iwb.alert_stalled_failures(state)
+        e["analysis_failed_at"] = time.time() - 5 * 3600
+        e["analysis"] = {"decision": "plan", "at": time.time() - 3600}     # answered after the failure
+        iwb.alert_stalled_failures(state)
+        self.assertEqual(self.events, [])
+
+    def test_old_work_failure_alerts_only_before_a_pr_exists(self):
+        state = json.loads(iwb.STATE.read_text())
+        e = state[self.KEY]
+        e["work_failed_at"] = time.time() - 4 * 3600
+        iwb.alert_stalled_failures(state)                             # status pr-open: the PR wait rules apply
+        self.assertEqual(self.events, [])
+        e["work"]["status"] = "approved"
+        iwb.alert_stalled_failures(state)
+        self.assertEqual(len(self.stalls()), 1)
+
+    def test_blocked_and_closed_entries_and_dry_runs_are_left_alone(self):
+        state = json.loads(iwb.STATE.read_text())
+        e = state[self.KEY]
+        e["analysis_failed_at"] = time.time() - 9 * 3600
+        e["blocked"] = True
+        iwb.alert_stalled_failures(state)
+        e.pop("blocked")
+        iwb.alert_stalled_failures(state, only={"other/repo#1"})
+        self.assertEqual(self.events, [])
+
+
+class EventLog(unittest.TestCase):
+    """IWB-03: one JSON line per transition in events.jsonl under the state dir; writing never raises."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        enter_context(self, mock.patch.object(iwb, "WORK_DIR", Path(self.tmp.name, "work")))
+        enter_context(self, mock.patch.object(iwb, "EVENT_LOG_ERROR", []))
+
+    def lines(self):
+        path = iwb.events_path()
+        return [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
+
+    def test_the_log_lives_in_the_state_dir(self):
+        self.assertEqual(iwb.events_path(), Path(self.tmp.name, "work", "events.jsonl"))
+
+    def test_line_shape_and_defaults(self):
+        entry = {"agent": "claude", "picked_up_at": 1000.0}
+        iwb.record_event("o/r#1", "analyze", "plan", entry, now=1090.5)
+        line, = self.lines()
+        self.assertEqual(sorted(line), ["attempt", "cost_usd", "duration_s", "key", "outcome", "runner", "step", "ts"])
+        self.assertEqual((line["key"], line["step"], line["outcome"]), ("o/r#1", "analyze", "plan"))
+        self.assertEqual((line["duration_s"], line["runner"], line["cost_usd"], line["attempt"]),
+                         (90.5, "claude", None, 1))
+        self.assertRegex(line["ts"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertEqual(entry["last_event_at"], 1090.5)
+
+    def test_duration_runs_from_the_previous_event_and_cost_comes_from_the_entry(self):
+        entry = {"agent": "codex", "picked_up_at": 0.0, "last_event_at": 500.0, "fail_count": 2,
+                 "work": {"runner": "claude", "cost_usd": 0.42}}
+        iwb.record_event("o/r#1", "code", "failed", entry, now=800.0)
+        iwb.record_event("o/r#1", "code", "pushed", entry, now=900.0)
+        first, second = self.lines()
+        self.assertEqual((first["duration_s"], first["runner"], first["cost_usd"], first["attempt"]),
+                         (300.0, "claude", 0.42, 2))
+        self.assertEqual((second["duration_s"], second["attempt"]), (100.0, 3))
+
+    def test_unknown_values_are_null(self):
+        iwb.record_event("o/r#2", "gate", "needs-kenny", None)
+        line, = self.lines()
+        self.assertEqual((line["duration_s"], line["runner"], line["cost_usd"]), (None, None, None))
+        iwb.record_event("o/r#2", "gate", "x", {"work": {"cost_usd": "free"}, "picked_up_at": "soon"})
+        self.assertEqual(self.lines()[1]["cost_usd"], None)
+        self.assertEqual(self.lines()[1]["duration_s"], None)
+
+    def test_a_write_error_never_reaches_the_caller_and_is_logged_once(self):
+        Path(self.tmp.name, "work").write_text("a file, not a directory")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            iwb.record_event("o/r#1", "analyze", "plan", {"agent": "claude"})
+            iwb.record_event("o/r#1", "analyze", "plan", {"agent": "claude"})
+        self.assertEqual(out.getvalue().count("could not write"), 1)
+
+    def test_mark_writes_failures_and_skips_waits(self):
+        saved = dict(iwb.OUTCOME)
+        self.addCleanup(lambda: (iwb.OUTCOME.clear(), iwb.OUTCOME.update(saved)))
+        with redirect_stdout(io.StringIO()):
+            iwb.mark("o/r#1", "waiting", "coding waits")
+            iwb.mark("o/r#1", "held", "limit")
+            iwb.mark("o/r#1", "deferred", "could not read the issue")
+            iwb.mark("o/r#1", "failed", "analysis could not run", "analyze", {"agent": "claude", "fail_count": 1})
+            iwb.mark("o/r#2", "failed", "queued event failed")
+        a, b = self.lines()
+        self.assertEqual((a["step"], a["outcome"], a["attempt"]), ("analyze", "failed", 1))
+        self.assertEqual((b["key"], b["step"], b["outcome"]), ("o/r#2", None, "failed"))
+
+
+class AutoMergeEvents(AutoMergeFixture):
+    """IWB-03 through the merge gate."""
+
+    def setUp(self):
+        super().setUp()
+        enter_context(self, mock.patch.object(iwb, "WORK_DIR", Path(self.tmp.name, "work")))
+
+    def lines(self):
+        return [json.loads(l) for l in iwb.events_path().read_text().splitlines()] if iwb.events_path().exists() else []
+
+    def test_a_merge_writes_one_event_with_its_duration(self):
+        data = json.loads(iwb.STATE.read_text())
+        data[self.KEY]["picked_up_at"] = time.time() - 600
+        iwb.STATE.write_text(json.dumps(data))
+        self.run_pass()
+        line, = self.lines()
+        self.assertEqual((line["key"], line["step"], line["outcome"], line["runner"]),
+                         (self.KEY, "merge", "merged", "claude"))
+        self.assertGreaterEqual(line["duration_s"], 600)
+        self.assertEqual(json.loads(iwb.STATE.read_text())[self.KEY]["last_event_at"] > 0, True)
+
+    def test_needs_kenny_writes_one_event(self):
+        self.pr["user"] = "kennylhilljr"
+        self.run_pass()
+        line, = self.lines()
+        self.assertEqual((line["step"], line["outcome"]), ("gate", "needs-kenny"))
+
+    def test_a_waiting_pr_writes_nothing(self):
+        self.reviews = []
+        self.run_pass()
+        self.assertEqual(self.lines(), [])
+
+    def test_an_unwritable_log_does_not_stop_the_merge(self):
+        iwb.events_path().mkdir(parents=True)           # a directory where the file should be: every write fails
+        self.run_pass()
+        self.assertEqual(self.work()["status"], "merged")
+
+
+class AnalyzeEvents(unittest.TestCase):
+    KEY = Analyze.KEY
+    setUp, tearDown, fake_gh, run_pass, state = (Analyze.setUp, Analyze.tearDown, Analyze.fake_gh, Analyze.run_pass,
+                                                  Analyze.state)
+
+    def lines(self):
+        return [json.loads(l) for l in iwb.events_path().read_text().splitlines()] if iwb.events_path().exists() else []
+
+    def test_an_analysis_and_a_failure_each_write_one_event(self):
+        iwb.WORK_DIR = Path(self.tmp.name, "work")
+        self.answers = [RuntimeError("usage limit")]
+        self.run_pass()
+        failed, = self.lines()
+        self.assertEqual((failed["step"], failed["outcome"], failed["attempt"], failed["runner"]),
+                         ("analyze", "failed", 1, "claude"))
+        data = json.loads(iwb.STATE.read_text())
+        data[self.KEY]["analysis_failed_at"] = time.time() - 7200
+        iwb.STATE.write_text(json.dumps(data))
+        self.answers = [answer({"decision": "no_change", "summary": "nothing to do"})]
+        self.run_pass()
+        done = self.lines()[1]
+        self.assertEqual((done["step"], done["outcome"], done["attempt"]), ("analyze", "no_change", 2))
+
+
+class RedAtMerge(AutoMergeFixture):
+    """IWB-04: the merge gate needs, for each non-mechanical unit, a command red at the base and green on the head."""
+    CMD = "python3 -m unittest"
+
+    def set_approval(self, **fields):
+        data = json.loads(iwb.STATE.read_text())
+        ap = data[self.KEY]["approval"]
+        ap.pop("red", None)
+        ap.update(fields)
+        iwb.STATE.write_text(json.dumps(data))
+
+    def red(self, failed=True, mechanical=False, cmd=None):
+        return {"u1": {"mechanical": mechanical, "commands": {cmd or self.CMD: failed}}}
+
+    def test_red_at_base_and_green_on_the_head_merges(self):
+        self.set_approval(red=self.red(True))
+        self.run_pass()
+        self.assertEqual(len(self.merges()), 1)
+        self.assertEqual(self.work()["status"], "merged")
+
+    def test_a_command_that_never_failed_at_the_base_goes_to_kenny(self):
+        self.set_approval(red=self.red(False))
+        self.run_pass()
+        self.assert_needs_kenny("both failed on the unchanged code and passes on the head")
+        self.assertIn("`u1`", self.posts[0][2])
+
+    def test_a_red_command_that_was_not_run_on_the_head_goes_to_kenny(self):
+        self.set_approval(red=self.red(True, cmd="python3 -m unittest tests.other"))
+        self.run_pass()
+        self.assert_needs_kenny("both failed on the unchanged code")
+
+    def test_a_mechanical_unit_needs_no_red(self):
+        self.set_approval(red=self.red(False, mechanical=True))
+        self.run_pass()
+        self.assertEqual(len(self.merges()), 1)
+
+    def test_an_approval_with_no_red_evidence_merges_as_before(self):
+        self.set_approval()
+        self.run_pass()
+        self.assertEqual(len(self.merges()), 1)
+        self.set_approval(red={})
+        self.assertIsNone(iwb.red_gate_problem(json.loads(iwb.STATE.read_text())[self.KEY], [], {}))
+
+    def test_malformed_red_evidence_never_blocks(self):
+        for red in ("yes", [], {"u1": "x"}, {"u1": {"commands": ["a"]}}):
+            self.assertIsNone(iwb.red_gate_problem({"approval": {"red": red}}, [], {}), red)
+        self.assertIsNone(iwb.red_gate_problem({"approval": "x"}, [], {}))
+        self.assertIsNone(iwb.red_gate_problem({}, [], {}))
+
+    def test_the_config_key_turns_the_gate_off(self):
+        self.set_approval(red=self.red(False))
+        self.config(require_red_at_merge=False)
+        self.run_pass()
+        self.assertEqual(len(self.merges()), 1)
+
+    def test_only_a_unit_without_evidence_fails_the_gate(self):
+        runs = [{"command": "a", "exit": 0}, {"command": "b", "exit": 0}]
+        red = {"u1": {"mechanical": False, "commands": {"a": True}}, "u2": {"mechanical": False, "commands": {"b": False}},
+               "u3": {"mechanical": True, "commands": {"c": False}}}
+        why = iwb.red_gate_problem({"approval": {"red": red}}, runs, {})
+        self.assertIn("`u2`", why)
+        self.assertNotIn("`u1`", why)
+        self.assertNotIn("`u3`", why)
+
+
+class AnalyzeCriteria(unittest.TestCase):
+    """IWB-04: a plan for an issue with checkboxes must say which unit covers each one."""
+    KEY = Analyze.KEY
+    setUp, tearDown, fake_gh, run_pass, state = (Analyze.setUp, Analyze.tearDown, Analyze.fake_gh, Analyze.run_pass,
+                                                  Analyze.state)
+    BODY = "Do these:\n\n- [ ] add retries to the uploader\n- [x] already done thing\n* [ ] document the new flag\n"
+
+    def plan(self, **extra):
+        return {"decision": "plan", "summary": "s", "units": [unit("u1"), unit("u2")], **extra}
+
+    def analyzed(self, obj, body):
+        """What analyze_one makes of the model's answer for an issue with this body."""
+        iwb.run_model = lambda agent, prompt, stdin, cwd: answer(obj)
+        job = {"repo": "kennylhilljr/demo", "bot": "claude-dev", "agent": "claude", "text": "t", "issue": {"body": body}}
+        return iwb.analyze_one(job)
+
+    def test_checkboxes_are_read_outside_code_fences_and_unchecked_only(self):
+        body = "- [ ] one\n- [x] done\n```\n- [ ] fenced\n```\n1. [ ] two\n  - [ ] nested three\n[ ] not a list item\n"
+        self.assertEqual(iwb.issue_checkboxes(body), ["one", "two", "nested three"])
+        self.assertEqual(iwb.issue_checkboxes(None), [])
+
+    def test_an_uncovered_checkbox_makes_the_plan_unusable(self):
+        with self.assertRaisesRegex(ValueError, "no unit covers.*add retries.*document the new flag"):
+            self.analyzed(self.plan(), self.BODY)
+        part = self.plan(criteria=[{"text": "add retries to the uploader", "covered_by_unit": "u1"}])
+        with self.assertRaisesRegex(ValueError, "document the new flag"):
+            self.analyzed(part, self.BODY)
+
+    def test_a_criterion_must_name_a_unit_of_the_plan(self):
+        bad = self.plan(criteria=[{"text": "add retries to the uploader", "covered_by_unit": "ghost"},
+                                  {"text": "document the new flag", "covered_by_unit": "u2"}])
+        with self.assertRaisesRegex(ValueError, "add retries"):
+            self.analyzed(bad, self.BODY)
+        for junk in ("x", [None, 3, {"text": 1}], {"text": "a"}):
+            with self.assertRaises(ValueError):
+                self.analyzed(self.plan(criteria=junk), self.BODY)
+
+    def test_every_checkbox_covered_is_accepted(self):
+        ok = self.plan(criteria=[{"text": "Add retries to the uploader", "covered_by_unit": "u1"},
+                                 {"text": "document the new flag (README)", "covered_by_unit": "u2"}])
+        self.assertEqual(self.analyzed(ok, self.BODY)["decision"], "plan")
+
+    def test_no_checkboxes_means_no_criteria_are_needed(self):
+        self.assertEqual(self.analyzed(self.plan(), "Retry failed uploads.")["decision"], "plan")
+        self.assertEqual(self.analyzed(self.plan(), None)["decision"], "plan")
+        self.assertEqual(self.analyzed(self.plan(), "- [x] done already\n")["decision"], "plan")
+
+    def test_the_config_key_turns_the_check_off(self):
+        iwb.CONFIG.write_text(json.dumps({"require_criteria": False}))
+        self.assertEqual(self.analyzed(self.plan(), self.BODY)["decision"], "plan")
+
+    def test_the_prompt_asks_for_criteria(self):
+        self.assertIn("covered_by_unit", iwb.ANALYSIS_PROMPT)
+        iwb.ANALYSIS_PROMPT.format(repo="o/r", branch="main", sha="abc", cost="$5", example="{}", pending="")
+
+    def test_a_pass_rejects_an_uncovered_checkbox_and_posts_nothing(self):
+        self.issue["body"] = self.BODY
+        self.answers = [answer(self.plan())]
+        self.run_pass()
+        self.assertEqual(self.posts, [])
+        self.assertEqual(self.state()["attempts"], 1)
+
+    def test_a_pass_posts_a_covered_plan_and_keeps_the_criteria(self):
+        self.issue["body"] = self.BODY
+        crit = [{"text": "add retries to the uploader", "covered_by_unit": "u1"},
+                {"text": "document the new flag", "covered_by_unit": "u2"}]
+        self.answers = [answer(self.plan(criteria=crit))]
+        self.run_pass()
+        self.assertEqual(self.posts[0][1], "bot:planned")
+        self.assertEqual(self.state()["analysis"]["criteria"], crit)
+
+
+class ScopeAtGate(AutoMergeFixture):
+    """IWB-05: the gate re-checks the PR's files against the union of the plan's unit scopes."""
+
+    def test_a_file_outside_the_plan_goes_to_kenny(self):
+        self.files = [{"file": "src/parser.py", "old": ""}, {"file": "docs/extra.md", "old": ""}]
+        self.run_pass()
+        self.assert_needs_kenny("`docs/extra.md` is outside the plan's scope")
+        self.assertEqual(self.accepted, [])
+
+    def test_a_rename_out_of_scope_counts_through_its_old_name(self):
+        self.files = [{"file": "src/parser.py", "old": "src/secret_old.py"}]
+        self.run_pass()
+        self.assert_needs_kenny("`src/secret_old.py` is outside the plan's scope")
+
+    def test_the_union_of_the_unit_scopes_is_allowed(self):
+        self.units = [coding_unit("u1", ["src/parser.py"]), coding_unit("u2", ["src/other.py"])]
+        self.save_entry()
+        self.files = [{"file": "src/parser.py", "old": ""}, {"file": "src/other.py", "old": ""}]
+        self.run_pass()
+        self.assertEqual(len(self.merges()), 1)
+
+    def test_repair_units_do_not_widen_the_scope(self):
+        self.save_entry(repair={"status": "pushed", "units": [coding_unit("repair-1", ["src/parser.py"])]})
+        self.files = [{"file": "src/parser.py", "old": ""}, {"file": "src/new.py", "old": ""}]
+        self.run_pass()
+        self.assert_needs_kenny("`src/new.py` is outside the plan's scope")
+
+    def test_scope_problems_runs_in_pr_gate_with_no_new_reads(self):
+        reads = []
+        iwb.prbot.gh_read = lambda args: reads.append(args[1]) or self.fake_gh(args)
+        self.run_pass()
+        self.assertEqual(len(self.merges()), 1)
+        self.assertEqual(len([r for r in reads if "/files" in r]), 1)    # the PR's files, read once, serve the scope check
+
+    def test_an_unreadable_plan_skips_the_scope_check(self):
+        self.assertIsNone(iwb.plan_units({"plan_file": "/no/such/plan.json", "work": {}}))
+        self.assertIsNone(iwb.plan_units({"work": {}}))
+        self.assertEqual(len(iwb.plan_units(json.loads(iwb.STATE.read_text())[self.KEY])), 1)
+
+
+class AlertFallback(unittest.TestCase):
+    """IWB-06: an alert that cannot be delivered is kept in a file, and a crash keeps its traceback."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.fallback = Path(self.tmp.name, "state", "attention-fallback.jsonl")
+        enter_context(self, mock.patch.object(iwb, "ATTENTION_FALLBACK", self.fallback))
+        enter_context(self, mock.patch.object(iwb, "WORK_DIR", Path(self.tmp.name, "work")))
+        enter_context(self, mock.patch.object(iwb.prbot, "bot_config", lambda bot: {"slug": bot + "-gh"}, create=True))
+        self.sent = []
+        self.result = False
+        enter_context(self, mock.patch.object(iwb.prbot, "openclaw_attention",
+                                            lambda r, d: self.sent.append((r, d)) or self.result, create=True))
+
+    def lines(self):
+        return [json.loads(l) for l in self.fallback.read_text().splitlines()] if self.fallback.exists() else []
+
+    def test_an_undelivered_alert_is_appended_to_the_fallback_file(self):
+        with redirect_stdout(io.StringIO()):
+            self.assertIs(iwb.attention("claude-dev", "needs-kenny: o/r#1", {"url": "https://x/1"}), False)
+            iwb.attention("claude-dev", "stalled: o/r#2", {"why": "2h"})
+        a, b = self.lines()
+        self.assertEqual((a["reason"], a["detail"], a["delivered"]),
+                         ("[claude-dev-gh] needs-kenny: o/r#1", {"url": "https://x/1"}, False))
+        self.assertEqual(b["reason"], "[claude-dev-gh] stalled: o/r#2")
+        self.assertRegex(a["ts"], r"^\d{4}-\d\d-\d\dT")
+        self.assertEqual(len(self.sent), 2)                          # still tried the channel first
+
+    def test_a_delivered_alert_or_an_unknown_result_writes_nothing(self):
+        for result in (True, None):
+            self.result = result
+            self.assertIs(iwb.attention("claude-dev", "x", {}), result)
+        self.assertFalse(self.fallback.exists())
+
+    def test_a_channel_that_raises_is_kept_too(self):
+        def boom(r, d):
+            raise RuntimeError("socket closed")
+        with mock.patch.object(iwb.prbot, "openclaw_attention", boom), redirect_stdout(io.StringIO()):
+            self.assertIs(iwb.attention("claude-dev", "x", {"a": 1}), False)
+        line, = self.lines()
+        self.assertEqual(line["detail"]["detail"], {"a": 1})
+        self.assertIn("socket closed", line["detail"]["error"])
+
+    def test_token_shaped_text_is_redacted_in_the_fallback(self):
+        with redirect_stdout(io.StringIO()):
+            iwb.attention("claude-dev", "x", {"problem": "failed with ghp_abcdefghijklmnopqrstuvwxyz0123"})
+        text = self.fallback.read_text()
+        self.assertNotIn("ghp_abcdef", text)
+        self.assertIn("[redacted]", text)
+
+    def test_a_fallback_that_cannot_be_written_never_raises(self):
+        self.fallback.parent.mkdir(parents=True)
+        self.fallback.mkdir()                                        # a directory where the file should be
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertIs(iwb.attention("claude-dev", "x", {}), False)
+        self.assertIn("nor keep it", out.getvalue())
+
+    def test_the_default_fallback_sits_beside_the_event_queues_and_can_be_overridden(self):
+        src = (ROOT / "iwb").read_text()
+        self.assertIn('os.environ.get("IWB_ATTENTION_FALLBACK", EVENTS_ROOT / "attention-fallback.jsonl")', src)
+        self.assertEqual(iwb.EVENTS_ROOT, Path.home() / ".local" / "state" / "github-events")
+
+    def test_a_traceback_goes_to_its_own_log_file_with_secrets_removed(self):
+        try:
+            raise ValueError("bad token ghp_abcdefghijklmnopqrstuvwxyz0123")
+        except ValueError as e:
+            note = iwb.crash_note("o/r#1", "code", e)
+        path = Path(note.split("traceback in ")[1].rstrip(")"))
+        self.assertTrue(path.is_file())
+        self.assertEqual(path.parent, iwb.WORK_DIR / "logs")
+        text = path.read_text()
+        self.assertIn("Traceback (most recent call last)", text)
+        self.assertIn("test_a_traceback_goes_to_its_own_log_file", text)    # the frames, not only the message
+        self.assertNotIn("ghp_abcdef", text)
+        self.assertTrue(note.startswith("ValueError: "))
+        self.assertEqual(oct(path.stat().st_mode & 0o777), "0o600")
+
+    def test_an_unwritable_log_dir_keeps_the_short_message(self):
+        iwb.WORK_DIR.parent.mkdir(parents=True, exist_ok=True)
+        iwb.WORK_DIR.write_text("a file, not a directory")
+        try:
+            raise RuntimeError("boom")
+        except RuntimeError as e:
+            self.assertEqual(iwb.crash_note("o/r#1", "code", e), "RuntimeError: boom")
+
+
+class CrashLogs(unittest.TestCase):
+    """The passes that catch every exception now write its traceback."""
+    KEY = Analyze.KEY
+    setUp, tearDown, fake_gh, run_pass, state = (Analyze.setUp, Analyze.tearDown, Analyze.fake_gh, Analyze.run_pass,
+                                                  Analyze.state)
+
+    def test_a_crash_posting_an_analysis_keeps_its_traceback(self):
+        iwb.WORK_DIR = Path(self.tmp.name, "work")
+        self.addCleanup(lambda: setattr(iwb, "WORK_DIR", Path(_DEFAULT_WORK.name)))
+        saved = iwb.finish_analysis
+        self.addCleanup(lambda: setattr(iwb, "finish_analysis", saved))
+
+        def boom(*a):
+            raise TypeError("post exploded")
+        iwb.finish_analysis = boom
+        self.answers = [answer({"decision": "no_change", "summary": "nothing to do"})]
+        log = self.run_pass()
+        self.assertIn("TypeError: post exploded (traceback in ", log)
+        files = list((iwb.WORK_DIR / "logs").glob("*.log"))
+        self.assertEqual(len(files), 1)
+        self.assertIn("in boom", files[0].read_text())
+
+
+class IntakeTrust(unittest.TestCase):
+    """IWB-07: refused untrusted issues are counted by login, bot logins alert once, config is read once per pass,
+    and who-added-bot:work is cached while the issue is unchanged."""
+    setUp0, tearDown0, fake_gh0, run_pass = Intake.setUp, Intake.tearDown, Intake.fake_gh, Intake.run_pass
+    OLD = "2026-01-01T00:00:00Z"
+
+    def setUp(self):
+        self.setUp0()
+        self.addCleanup(self.tearDown0)
+        saved = (iwb.CONFIG, iwb.prbot.openclaw_attention, iwb.trusted_openers, iwb.prbot.bot_config)
+        self.addCleanup(lambda: (setattr(iwb, "CONFIG", saved[0]), setattr(iwb.prbot, "openclaw_attention", saved[1]),
+                                 setattr(iwb, "trusted_openers", saved[2]), setattr(iwb.prbot, "bot_config", saved[3])))
+        iwb.CONFIG = Path(self.tmp.name, "config.json")
+        iwb.prbot.bot_config = lambda bot: {"slug": bot + "-gh"}
+        self.alerts, self.event_reads, self.config_reads = [], [], []
+        iwb.prbot.openclaw_attention = lambda r, d: self.alerts.append((r, d)) or True
+        real = iwb.trusted_openers
+        iwb.trusted_openers = lambda owner: self.config_reads.append(owner) or real(owner)
+
+    def fake_gh(self, args):
+        if "/events" in args[1]:
+            self.event_reads.append(args[1])
+        return self.fake_gh0(args)
+
+    def state(self):
+        return json.loads(iwb.STATE.read_text())
+
+    def test_config_is_read_once_per_pass_however_many_issues(self):
+        self.issues = [issue(n, user=f"stranger{n}") for n in range(1, 6)]
+        self.run_pass()
+        self.assertEqual(len(self.config_reads), 1)
+
+    def test_qualifies_uses_the_trusted_set_it_is_given(self):
+        iwb.trusted_openers = lambda owner: self.fail("config must not be read again")
+        ok, _ = iwb.qualifies("kennylhilljr/demo", issue(1, user="helper[bot]"),
+                              OWNER, trusted={OWNER, "helper[bot]"})
+        self.assertTrue(ok)
+
+    def test_the_pass_counts_refusals_by_login(self):
+        self.issues = [issue(1, user="stranger"), issue(2, user="stranger"), issue(3, user="other"), issue(4)]
+        out = self.run_pass()
+        self.assertIn("intake refused 3 issues as untrusted: other (1), stranger (2)", out)
+        self.assertEqual([n for n, _ in self.picked], [4])
+        self.assertEqual(self.alerts, [])                              # people are counted, never alerted
+
+    def test_nothing_refused_logs_no_summary(self):
+        self.issues = [issue(1)]
+        self.assertNotIn("refused", self.run_pass())
+
+    def test_a_bot_shaped_login_alerts_once_across_passes(self):
+        self.issues = [issue(1, user="dependabot[bot]"), issue(2, user="dependabot[bot]"),
+                       issue(3, user="renovate[bot]")]
+        self.run_pass()
+        self.assertEqual(sorted(r for r, _ in self.alerts),
+                         ["[claude-dev-gh] untrusted bot login refused: dependabot[bot]",
+                          "[claude-dev-gh] untrusted bot login refused: renovate[bot]"])
+        self.assertEqual([d["issues"] for _, d in sorted(self.alerts)], [2, 1])
+        self.run_pass()
+        self.issues.append(issue(4, user="dependabot[bot]"))
+        self.run_pass()
+        self.assertEqual(len(self.alerts), 2)                          # still once per login
+        self.assertEqual(sorted(self.state()["_untrusted_alerted"]), ["dependabot[bot]", "renovate[bot]"])
+
+    def test_a_dry_run_alerts_and_records_nothing(self):
+        self.issues = [issue(1, user="dependabot[bot]")]
+        out = self.run_pass(dry_run=True)
+        self.assertIn("refused 1 issue as untrusted: dependabot[bot] (1)", out)
+        self.assertEqual(self.alerts, [])
+        self.assertFalse(iwb.STATE.exists())
+
+    def test_a_bot_that_adds_bot_work_is_counted_under_its_login(self):
+        self.issues = [issue(1, user="stranger", labels=["bot:work"])]
+        self.events = {1: [("bot:work", "helper[bot]")]}
+        out = self.run_pass()
+        self.assertIn("helper[bot] (1)", out)
+        self.assertEqual([r for r, _ in self.alerts], ["[claude-dev-gh] untrusted bot login refused: helper[bot]"])
+
+    def test_who_labeled_is_cached_while_the_issue_is_unchanged(self):
+        self.issues = [{**issue(1, user="stranger", labels=["bot:work"]), "updated_at": self.OLD}]
+        self.events = {1: [("bot:work", "stranger")]}
+        self.run_pass()
+        self.run_pass()
+        self.run_pass()
+        self.assertEqual(len(self.event_reads), 1)
+        self.assertEqual(list(self.state()["_label_actor"].values())[0]["who"], "stranger")
+        self.issues[0]["updated_at"] = "2026-02-02T00:00:00Z"          # a label (or anything) changed
+        self.events = {1: [("bot:work", OWNER)]}
+        self.run_pass()
+        self.assertEqual(len(self.event_reads), 2)
+        self.assertEqual([n for n, _ in self.picked], [1])             # the owner's label now counts
+
+    def test_a_recently_changed_issue_is_never_cached(self):
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        self.issues = [{**issue(1, user="stranger", labels=["bot:work"]), "updated_at": now}]
+        self.events = {1: [("bot:work", "stranger")]}
+        self.run_pass()
+        self.run_pass()
+        self.assertEqual(len(self.event_reads), 2)
+        self.assertNotIn("_label_actor", self.state())
+
+    def test_an_issue_with_no_updated_at_is_not_cached(self):
+        self.issues = [issue(1, user="stranger", labels=["bot:work"])]
+        self.events = {1: [("bot:work", "stranger")]}
+        self.run_pass()
+        self.run_pass()
+        self.assertEqual(len(self.event_reads), 2)
+
+    def test_old_cache_entries_are_pruned(self):
+        cache = {"o/r#1:bot:work": {"at": self.OLD, "who": "x", "seen": 1.0},
+                 "o/r#2:bot:work": {"at": self.OLD, "who": "y", "seen": time.time()}, "o/r#3:bot:work": "junk"}
+        iwb.prune_label_cache(cache)
+        self.assertEqual(list(cache), ["o/r#2:bot:work"])
 
 
 class ReviewFindings(unittest.TestCase):
