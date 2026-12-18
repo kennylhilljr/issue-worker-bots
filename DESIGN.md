@@ -215,6 +215,8 @@ Retries back off. `fail_count` counts the failed tries of an entry in a row, inc
 
 Events: `record_event` appends one line per transition to `events.jsonl` in `WORK_DIR` (`ts`, `key`, `step`, `outcome`, `duration_s`, `runner`, `cost_usd`, `attempt`). The duration of an event runs from the previous event of the same issue (kept as `last_event_at` in its state entry), and from `picked_up_at` for the first one, so summing durations gives issue-to-merge time and the gaps between steps show idle time. Cost is null until a runner reports it. The write is one `O_APPEND` write and any error is swallowed after one log line.
 
+Red at the base. The red check already runs at approval. The approval entry now keeps its result (`approval.red`: per unit whether it is mechanical, per command whether it failed on the unchanged code), and `merge_now` requires one such command per non-mechanical unit to pass on the head. The requirement applies only to an approval that holds this evidence, so entries approved before the change, approvals by rule, and mechanical or documentation units behave as before; `require_red_at_merge: false` removes it. The analysis prompt asks for `criteria` with `covered_by_unit`, checked only when the issue body has unchecked checkboxes (`require_criteria: false` removes that check). The static half (the plan lint's vacuous-acceptance finding) lives in the orchestrator.
+
 ## Budgets and limits
 
 | Limit | Default | On reaching it |

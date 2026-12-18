@@ -1751,6 +1751,21 @@ class Approve(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             iwb.cmd_approve(**kw)
 
+    def test_approval_keeps_the_red_evidence_per_command(self):
+        self.plan(code_unit("fix", cmds=["python3 -m unittest", "python3 -m unittest tests.test_app"]))
+        self.red = {"fix": {"runs": [{"command": "python3 -m unittest", "exit": 1, "output": ""},
+                                     {"command": "python3 -m unittest tests.test_app", "exit": 0, "output": ""}],
+                            "red": True, "mechanical": False, "ok": True}}
+        self.verdicts = [{"verdict": "approve", "summary": "ok"}]
+        self.run_pass()
+        self.assertEqual(self.entry()["approval"]["red"], {"fix": {"mechanical": False, "commands": {
+            "python3 -m unittest": True, "python3 -m unittest tests.test_app": False}}})
+
+    def test_an_approval_by_rule_keeps_no_red_evidence(self):
+        self.plan(code_unit("readme", files=["README.md"], cmds=["python3 -m unittest tests.test_readme"]))
+        self.run_pass()
+        self.assertNotIn("red", self.entry()["approval"])
+
     def test_docs_plan_is_approved_by_rule_with_no_model(self):
         # issue-worker-bots#2: a README update must not pay for a frontier-model review
         self.plan(code_unit("readme", files=["README.md"], cmds=["python3 -m unittest tests.test_readme"]))
@@ -7024,6 +7039,143 @@ class AnalyzeEvents(unittest.TestCase):
         self.run_pass()
         done = self.lines()[1]
         self.assertEqual((done["step"], done["outcome"], done["attempt"]), ("analyze", "no_change", 2))
+
+
+class RedAtMerge(AutoMergeFixture):
+    """IWB-04: the merge gate needs, for each non-mechanical unit, a command red at the base and green on the head."""
+    CMD = "python3 -m unittest"
+
+    def set_approval(self, **fields):
+        data = json.loads(iwb.STATE.read_text())
+        ap = data[self.KEY]["approval"]
+        ap.pop("red", None)
+        ap.update(fields)
+        iwb.STATE.write_text(json.dumps(data))
+
+    def red(self, failed=True, mechanical=False, cmd=None):
+        return {"u1": {"mechanical": mechanical, "commands": {cmd or self.CMD: failed}}}
+
+    def test_red_at_base_and_green_on_the_head_merges(self):
+        self.set_approval(red=self.red(True))
+        self.run_pass()
+        self.assertEqual(len(self.merges()), 1)
+        self.assertEqual(self.work()["status"], "merged")
+
+    def test_a_command_that_never_failed_at_the_base_goes_to_kenny(self):
+        self.set_approval(red=self.red(False))
+        self.run_pass()
+        self.assert_needs_kenny("both failed on the unchanged code and passes on the head")
+        self.assertIn("`u1`", self.posts[0][2])
+
+    def test_a_red_command_that_was_not_run_on_the_head_goes_to_kenny(self):
+        self.set_approval(red=self.red(True, cmd="python3 -m unittest tests.other"))
+        self.run_pass()
+        self.assert_needs_kenny("both failed on the unchanged code")
+
+    def test_a_mechanical_unit_needs_no_red(self):
+        self.set_approval(red=self.red(False, mechanical=True))
+        self.run_pass()
+        self.assertEqual(len(self.merges()), 1)
+
+    def test_an_approval_with_no_red_evidence_merges_as_before(self):
+        self.set_approval()
+        self.run_pass()
+        self.assertEqual(len(self.merges()), 1)
+        self.set_approval(red={})
+        self.assertIsNone(iwb.red_gate_problem(json.loads(iwb.STATE.read_text())[self.KEY], [], {}))
+
+    def test_malformed_red_evidence_never_blocks(self):
+        for red in ("yes", [], {"u1": "x"}, {"u1": {"commands": ["a"]}}):
+            self.assertIsNone(iwb.red_gate_problem({"approval": {"red": red}}, [], {}), red)
+        self.assertIsNone(iwb.red_gate_problem({"approval": "x"}, [], {}))
+        self.assertIsNone(iwb.red_gate_problem({}, [], {}))
+
+    def test_the_config_key_turns_the_gate_off(self):
+        self.set_approval(red=self.red(False))
+        self.config(require_red_at_merge=False)
+        self.run_pass()
+        self.assertEqual(len(self.merges()), 1)
+
+    def test_only_a_unit_without_evidence_fails_the_gate(self):
+        runs = [{"command": "a", "exit": 0}, {"command": "b", "exit": 0}]
+        red = {"u1": {"mechanical": False, "commands": {"a": True}}, "u2": {"mechanical": False, "commands": {"b": False}},
+               "u3": {"mechanical": True, "commands": {"c": False}}}
+        why = iwb.red_gate_problem({"approval": {"red": red}}, runs, {})
+        self.assertIn("`u2`", why)
+        self.assertNotIn("`u1`", why)
+        self.assertNotIn("`u3`", why)
+
+
+class AnalyzeCriteria(unittest.TestCase):
+    """IWB-04: a plan for an issue with checkboxes must say which unit covers each one."""
+    KEY = Analyze.KEY
+    setUp, tearDown, fake_gh, run_pass, state = (Analyze.setUp, Analyze.tearDown, Analyze.fake_gh, Analyze.run_pass,
+                                                  Analyze.state)
+    BODY = "Do these:\n\n- [ ] add retries to the uploader\n- [x] already done thing\n* [ ] document the new flag\n"
+
+    def plan(self, **extra):
+        return {"decision": "plan", "summary": "s", "units": [unit("u1"), unit("u2")], **extra}
+
+    def analyzed(self, obj, body):
+        """What analyze_one makes of the model's answer for an issue with this body."""
+        iwb.run_model = lambda agent, prompt, stdin, cwd: answer(obj)
+        job = {"repo": "kennylhilljr/demo", "bot": "claude-dev", "agent": "claude", "text": "t", "issue": {"body": body}}
+        return iwb.analyze_one(job)
+
+    def test_checkboxes_are_read_outside_code_fences_and_unchecked_only(self):
+        body = "- [ ] one\n- [x] done\n```\n- [ ] fenced\n```\n1. [ ] two\n  - [ ] nested three\n[ ] not a list item\n"
+        self.assertEqual(iwb.issue_checkboxes(body), ["one", "two", "nested three"])
+        self.assertEqual(iwb.issue_checkboxes(None), [])
+
+    def test_an_uncovered_checkbox_makes_the_plan_unusable(self):
+        with self.assertRaisesRegex(ValueError, "no unit covers.*add retries.*document the new flag"):
+            self.analyzed(self.plan(), self.BODY)
+        part = self.plan(criteria=[{"text": "add retries to the uploader", "covered_by_unit": "u1"}])
+        with self.assertRaisesRegex(ValueError, "document the new flag"):
+            self.analyzed(part, self.BODY)
+
+    def test_a_criterion_must_name_a_unit_of_the_plan(self):
+        bad = self.plan(criteria=[{"text": "add retries to the uploader", "covered_by_unit": "ghost"},
+                                  {"text": "document the new flag", "covered_by_unit": "u2"}])
+        with self.assertRaisesRegex(ValueError, "add retries"):
+            self.analyzed(bad, self.BODY)
+        for junk in ("x", [None, 3, {"text": 1}], {"text": "a"}):
+            with self.assertRaises(ValueError):
+                self.analyzed(self.plan(criteria=junk), self.BODY)
+
+    def test_every_checkbox_covered_is_accepted(self):
+        ok = self.plan(criteria=[{"text": "Add retries to the uploader", "covered_by_unit": "u1"},
+                                 {"text": "document the new flag (README)", "covered_by_unit": "u2"}])
+        self.assertEqual(self.analyzed(ok, self.BODY)["decision"], "plan")
+
+    def test_no_checkboxes_means_no_criteria_are_needed(self):
+        self.assertEqual(self.analyzed(self.plan(), "Retry failed uploads.")["decision"], "plan")
+        self.assertEqual(self.analyzed(self.plan(), None)["decision"], "plan")
+        self.assertEqual(self.analyzed(self.plan(), "- [x] done already\n")["decision"], "plan")
+
+    def test_the_config_key_turns_the_check_off(self):
+        iwb.CONFIG.write_text(json.dumps({"require_criteria": False}))
+        self.assertEqual(self.analyzed(self.plan(), self.BODY)["decision"], "plan")
+
+    def test_the_prompt_asks_for_criteria(self):
+        self.assertIn("covered_by_unit", iwb.ANALYSIS_PROMPT)
+        iwb.ANALYSIS_PROMPT.format(repo="o/r", branch="main", sha="abc", cost="$5", example="{}", pending="")
+
+    def test_a_pass_rejects_an_uncovered_checkbox_and_posts_nothing(self):
+        self.issue["body"] = self.BODY
+        self.answers = [answer(self.plan())]
+        self.run_pass()
+        self.assertEqual(self.posts, [])
+        self.assertEqual(self.state()["attempts"], 1)
+
+    def test_a_pass_posts_a_covered_plan_and_keeps_the_criteria(self):
+        self.issue["body"] = self.BODY
+        crit = [{"text": "add retries to the uploader", "covered_by_unit": "u1"},
+                {"text": "document the new flag", "covered_by_unit": "u2"}]
+        self.answers = [answer(self.plan(criteria=crit))]
+        self.run_pass()
+        self.assertEqual(self.posts[0][1], "bot:planned")
+        self.assertEqual(self.state()["analysis"]["criteria"], crit)
 
 
 class ReviewFindings(unittest.TestCase):

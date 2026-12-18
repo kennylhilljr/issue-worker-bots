@@ -509,6 +509,10 @@ Read the code you need. Change nothing. Then decide one of three things.
      is clearly small enough for less.
    Copy this unit shape exactly:
 {example}
+   When the issue has task-list checkboxes ("- [ ] ..."), the plan also needs "criteria": one object per
+   unchecked checkbox, with "text" (the checkbox's own words) and "covered_by_unit" (the id of the unit whose
+   acceptance commands show it is met). A plan that leaves a checkbox with no unit is rejected: add a unit for
+   it, or ask a question instead. Leave "criteria" out when the issue has no checkboxes.
 
 Answer with one JSON object in a ```json fenced block and nothing after it:
 {{"decision": "no_change", "summary": "why no code change is needed"}}
@@ -516,6 +520,9 @@ or
 {{"decision": "questions", "summary": "one paragraph", "questions": ["..."]}}
 or
 {{"decision": "plan", "summary": "one paragraph", "units": [ ... ]}}
+or, when the issue has checkboxes,
+{{"decision": "plan", "summary": "one paragraph", "units": [ ... ],
+ "criteria": [{{"text": "the checkbox text", "covered_by_unit": "unit id"}}]}}
 """
 
 EXAMPLE_UNIT = {
@@ -874,6 +881,33 @@ def run_model(agent, prompt, stdin, cwd, model=None):
     return out
 
 
+CHECKBOX = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+\[ \][ \t]+(\S.*?)[ \t]*$", re.M)
+
+
+def issue_checkboxes(body):
+    """The text of each unchecked task-list item in an issue body, outside fenced code blocks."""
+    plain = re.sub(r"(?s)(```|~~~).*?(\1|\Z)", "", body or "")
+    return [m.group(1) for m in CHECKBOX.finditer(plain)]
+
+
+def criteria_problem(a, body):
+    """Why a plan leaves an issue checkbox with no unit, or None. Only an issue with checkboxes is checked: each
+    needs a criteria entry whose text matches it and whose covered_by_unit names a unit of the plan."""
+    boxes = issue_checkboxes(body)
+    if not boxes:
+        return None
+    norm = lambda t: re.sub(r"[^a-z0-9]+", " ", str(t).lower()).strip()
+    ids = {u["id"] for u in a["units"]}
+    criteria = a.get("criteria")
+    good = [norm(c["text"]) for c in criteria if isinstance(c, dict) and isinstance(c.get("text"), str)
+            and norm(c["text"]) and c.get("covered_by_unit") in ids] if isinstance(criteria, list) else []
+    left = [b for b in boxes if not any(norm(b) in t or t in norm(b) for t in good)]
+    if left:
+        return ("the issue has checkboxes that no unit covers (give each a criteria entry with text and "
+                "covered_by_unit naming a unit): " + "; ".join(short(b, 80) for b in left[:5]))
+    return None
+
+
 def parse_answer(text):
     """The answer as a dict, or raises ValueError with the reason it is unusable."""
     blocks = re.findall(r"```json\s*([\[{].*?[\]}])\s*```", text, re.S)
@@ -1154,7 +1188,12 @@ def analyze_one(job):
                                         pending=REVISION_PENDING_NOTE if job.get("revision_pending") else "")
         raw = run_model(job["agent"], prompt, job["text"], f"{work}/repo")
         try:
-            return parse_answer(raw)
+            a = parse_answer(raw)
+            if a.get("decision") == "plan" and read_config().get("require_criteria", True) is not False:
+                why = criteria_problem(a, (job.get("issue") or {}).get("body"))
+                if why:
+                    raise ValueError(why)
+            return a
         except ValueError:
             raise
         except Exception as e:
@@ -1367,6 +1406,8 @@ def finish_analysis(job, answer, err, dry_run):
         entry["handled_at"] = replan_at
     entry["analysis"] = {"decision": answer["decision"], "at": time.time(), "model": model, "comment": url,
                          "digest": digest}
+    if isinstance(answer.get("criteria"), list):
+        entry["analysis"]["criteria"] = answer["criteria"]
     record_event(key, "analyze", answer["decision"], entry, runner=job["agent"])
     clear_failures(entry)
     tell_openclaw(bot, repo, number, issue["title"], slug, model, answer, url)
@@ -1910,6 +1951,40 @@ def red_check(units, repo_dir):
     return results
 
 
+def red_evidence(red):
+    """What the red check found, in the form the approval entry keeps and the merge gate reads: per unit whether it
+    is mechanical, and per acceptance command whether it failed (was not exit 0) on the unchanged code."""
+    return {uid: {"mechanical": bool(r.get("mechanical")),
+                  "commands": {x["command"]: x.get("exit") != 0 for x in r.get("runs", []) if x.get("command")}}
+            for uid, r in red.items()}
+
+
+def red_gate_problem(entry, runs, conf):
+    """Why the merge gate refuses for want of a test that was red at the base, or None. For each non-mechanical unit
+    of the approved plan it needs one acceptance command that failed on the unchanged code (the approval's red
+    evidence) and passes on the head (`runs`). Nothing is required of an approval that holds no red evidence
+    (approved before it was kept, or by rule with no red check), of a mechanical or documentation unit, or when
+    config.json "require_red_at_merge" is false."""
+    if (conf or {}).get("require_red_at_merge", True) is False:
+        return None
+    ap = entry.get("approval")
+    red = ap.get("red") if isinstance(ap, dict) else None
+    if not isinstance(red, dict) or not red:
+        return None
+    passing = {r.get("command") for r in runs if r.get("exit") == 0}
+    missing = []
+    for uid, rec in red.items():
+        cmds = rec.get("commands") if isinstance(rec, dict) else None
+        if not isinstance(cmds, dict) or rec.get("mechanical") is True:
+            continue
+        if not any(v is True and c in passing for c, v in cmds.items()):
+            missing.append(uid)
+    if not missing:
+        return None
+    return ("no acceptance command of " + ", ".join(f"`{u}`" for u in missing) + " both failed on the unchanged "
+            "code and passes on the head, so nothing shows the change made a difference")
+
+
 def parse_verdict(text):
     blocks = re.findall(r"```json\s*(\{.*?\})\s*```", text, re.S)
     raw = blocks[-1] if blocks else text[text.find("{"):text.rfind("}") + 1]
@@ -2202,7 +2277,8 @@ def cmd_approve(dry_run=False, limit=APPROVE_LIMIT, only=None, repo_filter=None)
             write_atomic(entry["plan_file"], json.dumps({"units": units}, indent=1) + "\n")
             url = post(reviewer, repo, number, body, "bot:approved")
             entry["approval"] = {"verdict": "approve", "level": level, "plan_digest": plan_digest(units), "source_digest": digest,
-                                 "approver": f"{slug}", "model": model["model"], "at": time.time(), "comment": url}
+                                 "approver": f"{slug}", "model": model["model"], "at": time.time(), "comment": url,
+                                 "red": red_evidence(red)}
             log(f"{key}: approved by {slug} {url}")
         elif v["verdict"] == "revise" and review_revisions(entry) < 1:
             url = post(reviewer, repo, number, body, "bot:planned")
@@ -4129,8 +4205,9 @@ def repair_round(key, entry, issue, state, since, ecc, review, findings, sha, ru
     log(f"{key}: repair round pushed {new[:10]}")
 
 
-def merge_now(key, entry, facts, review, minor, commands):
-    """Run the acceptance commands on the head, then squash-merge and label the issue bot:done."""
+def merge_now(key, entry, facts, review, minor, commands, conf=None):
+    """Run the acceptance commands on the head, then squash-merge and label the issue bot:done. Where the approval
+    kept red evidence, each non-mechanical unit also needs a command that was red at the base (red_gate_problem)."""
     repo, number = key.rsplit("#", 1)
     w, worker, pr = entry["work"], WORKERS[entry["agent"]], facts["pr"]
     try:
@@ -4154,6 +4231,10 @@ def merge_now(key, entry, facts, review, minor, commands):
         bad = next(r for r in runs if r["exit"] != 0)
         kenny_unless_landed(key, entry, f"`{short(bad['command'], 120)}` fails on the head `{pr['sha'][:10]}` (exit "
                                 f"{bad['exit']}: {short(bad['output'], 200)})")
+        return
+    why = red_gate_problem(entry, runs, read_config() if conf is None else conf)
+    if why:
+        kenny_unless_landed(key, entry, why)
         return
     done = landed(key, entry)
     if done:
@@ -4260,7 +4341,7 @@ def review_prs(keys, state, since, ecc, dry_run, runs, limit, conf, running=None
                     mark(key, "held", f"merge waits for the next pass (limit {MERGE_LIMIT})")
                 else:
                     merges += 1
-                    merge_now(key, entry, facts, *detail, commands)
+                    merge_now(key, entry, facts, *detail, commands, conf)
         except (RuntimeError, subprocess.SubprocessError, SystemExit, OSError) as e:
             if action == "repair":
                 record_failure(key, entry, "work_failed_at", e)
