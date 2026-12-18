@@ -1153,7 +1153,7 @@ def cmd_analyze(dry_run=False, limit=None, only=None, repo_filter=None):
                 or repo_filter is not None and not key.startswith(repo_filter + "#"):
             continue
         backfill_plan_at(entry)
-        if time.time() - entry.get("analysis_failed_at", 0) < RETRY_AFTER:
+        if time.time() - entry.get("analysis_failed_at", 0) < retry_delay(entry):
             mark(key, "waiting")              # the hour after a model failure; a queued event retries later
             continue
         repo, number = key.rsplit("#", 1)
@@ -1266,12 +1266,12 @@ def finish_analysis(job, answer, err, dry_run):
             shared_skills_blocked(entry, bot, repo, number, issue["title"], A_MARKER, "Analysis", err)
         return
     if isinstance(err, (RuntimeError, subprocess.SubprocessError, SystemExit)):
-        entry["analysis_failed_at"] = time.time()
-        mark(key, "failed", f"analysis could not run; retrying in {RETRY_AFTER // 60} minutes: {err}")
+        delay = record_failure(key, entry, "analysis_failed_at", err)
+        mark(key, "failed", f"analysis could not run; retrying in {delay // 60} minutes: {err}")
         return
     if err is not None and not isinstance(err, ValueError):
-        entry["analysis_failed_at"] = time.time()          # was an uncaught crash of the whole pass
-        mark(key, "failed", f"analysis crashed; retrying in {RETRY_AFTER // 60} minutes: "
+        delay = record_failure(key, entry, "analysis_failed_at", err)    # was an uncaught crash of the whole pass
+        mark(key, "failed", f"analysis crashed; retrying in {delay // 60} minutes: "
              f"{type(err).__name__}: {short(err, 300)}")
         return
     stuck = "bot:blocked"
@@ -1322,6 +1322,7 @@ def finish_analysis(job, answer, err, dry_run):
         entry["handled_at"] = replan_at
     entry["analysis"] = {"decision": answer["decision"], "at": time.time(), "model": model, "comment": url,
                          "digest": digest}
+    clear_failures(entry)
     tell_openclaw(bot, repo, number, issue["title"], slug, model, answer, url)
     log(f"{key}: posted {answer['decision']} ({label}) {url}")
 
@@ -2049,7 +2050,7 @@ def cmd_approve(dry_run=False, limit=APPROVE_LIMIT, only=None, repo_filter=None)
             continue
         if entry.get("stale_plan"):
             continue                                   # out of date: no approval until a new analysis
-        if time.time() - entry.get("approval_failed_at", 0) < RETRY_AFTER:
+        if time.time() - entry.get("approval_failed_at", 0) < retry_delay(entry):
             mark(key, "waiting")
             continue                                   # a model failure (limit, outage) retries after an hour
         try:
@@ -2132,7 +2133,7 @@ def cmd_approve(dry_run=False, limit=APPROVE_LIMIT, only=None, repo_filter=None)
                 shared_skills_blocked(entry, worker, repo, number, issue["title"], P_MARKER, "Approval", e)
             continue
         except (RuntimeError, subprocess.SubprocessError, SystemExit, ValueError) as e:
-            entry["approval_failed_at"] = time.time()
+            record_failure(key, entry, "approval_failed_at", e)
             mark(key, "failed", f"approval could not finish; will retry: {e}")
             continue
         finally:
@@ -2146,6 +2147,7 @@ def cmd_approve(dry_run=False, limit=APPROVE_LIMIT, only=None, repo_filter=None)
         if dry_run:
             log(f"{key}: would post ({v['verdict']}):\n{body}")
             continue
+        clear_failures(entry)
         if v["verdict"] == "approve":
             units = apply_verdict(units, v)
             write_atomic(entry["plan_file"], json.dumps({"units": units}, indent=1) + "\n")
@@ -3474,6 +3476,7 @@ def code_plan(key, entry, issue, state, since, ecc):
     entry.setdefault("branches", []).append({"branch": branch, "sha": sha, "run_id": run_id,
                                              "plan_digest": w["plan_digest"], "at": time.time()})
     w.update(status="pushed", default=default, pr_body=body)
+    clear_failures(entry)
     save_state(state, since)        # pushed: a retry opens the PR from this branch and never pushes again
     finish_pr(key, entry, issue, state, since)
 
@@ -3547,8 +3550,8 @@ def finish_pr(key, entry, issue, state, since):
             ready_pr(worker, repo, rec["pr"])
             rec["ready"] = True
     except RuntimeError as e:
-        entry["work_failed_at"] = time.time()
-        mark(key, "failed", f"pull request for `{w['branch']}` not finished; retrying in {RETRY_AFTER // 60} minutes: {e}")
+        delay = record_failure(key, entry, "work_failed_at", e)
+        mark(key, "failed", f"pull request for `{w['branch']}` not finished; retrying in {delay // 60} minutes: {e}")
         return
     for old in entry["branches"]:
         if old is not rec and old.get("pr") and not old.get("closed"):
@@ -3564,10 +3567,11 @@ def finish_pr(key, entry, issue, state, since):
         w["comment"] = post(worker, repo, number, f"{W_MARKER}\nPull request opened and marked ready for review: "
                             f"{rec['pr']}", "bot:pr-open")
     except RuntimeError as e:       # still "pushed": the next try skips the steps above that are done
-        entry["work_failed_at"] = time.time()
-        mark(key, "failed", f"could not label the issue bot:pr-open; retrying in {RETRY_AFTER // 60} minutes: {e}")
+        delay = record_failure(key, entry, "work_failed_at", e)
+        mark(key, "failed", f"could not label the issue bot:pr-open; retrying in {delay // 60} minutes: {e}")
         return
     w.update(status="pr-open", done_at=time.time())
+    clear_failures(entry)
 
 
 # ---------- step 5: the cross-review, one repair round, and the gated merge ----------
@@ -3638,6 +3642,59 @@ STALL_CHECKS = 6 * 3600     # the same for checks still running or GitHub still 
 STALL_FAILED = 3 * 3600     # a failed analysis or coding try that nothing has retried for this long
 
 
+RETRY_MAX = 6 * 3600        # the longest wait between retries once failures repeat
+RETRY_TRANSIENT = 600       # the first retry after a transient error (timeout, gateway, connection)
+FAIL_ALERT_AT = 5           # failures in a row (since the last success) that raise one attention alert
+TRANSIENT_RX = re.compile(r"(?i)timed? ?out|connection (?:reset|refused|aborted|error)|temporar(?:y|ily) "
+                          r"(?:unavailable|failure)|\b(?:502|503|504|529)\b|bad gateway|service unavailable|"
+                          r"gateway time-?out|overloaded|could not resolve host|network is unreachable")
+LIMIT_RX = re.compile(r"(?i)usage limit|rate limit|quota|credit balance")
+
+
+def transient_error(err):
+    """Whether a failure looks like a passing network or service fault; a usage limit never does (the quota paths
+    wait for its reset)."""
+    text = str(err or "")
+    return bool(TRANSIENT_RX.search(text)) and not LIMIT_RX.search(text)
+
+
+def retry_delay(entry):
+    """Seconds a failed step waits before its next try: RETRY_AFTER after the first failure (RETRY_TRANSIENT when it
+    looked transient), then doubling, at most RETRY_MAX. An entry with no fail_count (state written before this
+    existed) waits RETRY_AFTER, as it always did."""
+    n = entry.get("fail_count")
+    if not isinstance(n, int) or isinstance(n, bool) or n <= 0:
+        return RETRY_AFTER
+    if n == 1 and entry.get("fail_transient") is True:
+        return RETRY_TRANSIENT
+    return min(RETRY_AFTER * 2 ** (n - 1), RETRY_MAX)
+
+
+def record_failure(key, entry, field, err=None):
+    """A step failed: stamp entry[field] (the time its retry gate counts from), count the failure, and send one
+    attention alert at FAIL_ALERT_AT. Returns the delay before the next try, for the log line. Counting does not
+    touch `attempts` (the unusable-answer counter)."""
+    n = entry.get("fail_count")
+    n = (n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else 0) + 1
+    entry[field] = time.time()
+    entry["fail_count"] = n
+    if transient_error(err):
+        entry["fail_transient"] = True
+    else:
+        entry.pop("fail_transient", None)
+    if n >= FAIL_ALERT_AT and "agent" in entry:
+        stall_alert(key, entry, "failures", WORKERS[entry["agent"]], f"{n} failures in a row ({field})",
+                    {"failures": n, "field": field, "problem": short(err, 300)}, "failing")
+    return retry_delay(entry)
+
+
+def clear_failures(entry):
+    """A step succeeded: the next failure starts the backoff again."""
+    for f in ("fail_count", "fail_transient"):
+        entry.pop(f, None)
+    clear_alerted(entry, "failures")
+
+
 def alerted_once(entry, kind):
     """True when the `kind` alert was already sent for this entry; entry["alerted_at"] is {kind: time}."""
     return isinstance(entry.get("alerted_at"), dict) and kind in entry["alerted_at"]
@@ -3656,14 +3713,14 @@ def clear_alerted(entry, kind):
             entry.pop("alerted_at")
 
 
-def stall_alert(key, entry, kind, bot, why, detail):
+def stall_alert(key, entry, kind, bot, why, detail, label="stalled"):
     """One attention alert per stall: guarded by entry["alerted_at"][kind], which stays until the stall ends. A
     failure to send it is logged and never reaches the pass."""
     if alerted_once(entry, kind):
         return False
     set_alerted(entry, kind)
     try:
-        attention(bot, f"stalled: {key}", {"why": short(why, 300), **detail})
+        attention(bot, f"{label}: {key}", {"why": short(why, 300), **detail})
     except Exception as e:
         log(f"{key}: could not send the stall alert: {type(e).__name__}: {short(e, 200)}")
     return True
@@ -3691,21 +3748,22 @@ def end_wait(entry):
 
 def alert_stalled_failures(state, only=None, now=None):
     """Alert once per entry whose last failed try (analysis_failed_at, or work_failed_at before a PR exists) is
-    older than STALL_FAILED with nothing since: no analysis newer than the failure, the plan still waiting to be
+    older than STALL_FAILED (or, with a long backoff, its retry delay plus an hour) with nothing since: no analysis newer than the failure, the plan still waiting to be
     coded. A retry that fails again refreshes the timestamp, so only a try nothing retried gets here."""
     now = now or time.time()
     for key, entry in state.items():
         if key.startswith("_") or not isinstance(entry, dict) or "agent" not in entry \
                 or only is not None and key not in only or entry.get("blocked") or entry.get("closed"):
             continue
+        limit = max(STALL_FAILED, retry_delay(entry) + 3600)    # a backed-off retry is not yet a stall
         failed = entry.get("analysis_failed_at")
         stuck = None
-        if isinstance(failed, (int, float)) and now - failed >= STALL_FAILED \
+        if isinstance(failed, (int, float)) and now - failed >= limit \
                 and (entry.get("analysis") or {}).get("at", 0) < failed:
             stuck = ("analysis_failed_at", failed)
         w = entry.get("work") or {}
         failed = entry.get("work_failed_at")
-        if stuck is None and isinstance(failed, (int, float)) and now - failed >= STALL_FAILED \
+        if stuck is None and isinstance(failed, (int, float)) and now - failed >= limit \
                 and w.get("status") in (None, "approved", "in-progress", "pushed", "stopped", "quota"):
             stuck = ("work_failed_at", failed)
         if stuck:
@@ -4005,6 +4063,7 @@ def repair_round(key, entry, issue, state, since, ecc, review, findings, sha, ru
     finally:
         in_use.__exit__()
     w["repair"].update(status="pushed", sha=new, done_at=time.time())
+    clear_failures(entry)
     try:
         run_gh_as(worker, repo, ["issue", "comment", number, "-R", repo, "--body",
                                  f"{W_MARKER}\nRepair round pushed `{new[:10]}` to {w['pr']}; it merges once the "
@@ -4111,7 +4170,7 @@ def review_prs(keys, state, since, ecc, dry_run, runs, limit, conf, running=None
                     mark(key, "waiting", f"repair round waits for a usage limit ({runner} runs it) to reset at "
                          f"{time.strftime('%Y-%m-%d %H:%M %Z', time.localtime(until))}")
                     continue
-                if time.time() - entry.get("work_failed_at", 0) < RETRY_AFTER:
+                if time.time() - entry.get("work_failed_at", 0) < retry_delay(entry):
                     mark(key, "waiting", "repair round waits an hour after its last try failed to start")
                     continue
                 busy = capacity_problem(running, repo, runner, conf)
@@ -4147,7 +4206,7 @@ def review_prs(keys, state, since, ecc, dry_run, runs, limit, conf, running=None
                     merge_now(key, entry, facts, *detail, commands)
         except (RuntimeError, subprocess.SubprocessError, SystemExit, OSError) as e:
             if action == "repair":
-                entry["work_failed_at"] = time.time()
+                record_failure(key, entry, "work_failed_at", e)
             mark(key, "failed", f"PR step ({action}) could not run; retrying next pass: {e}")
         save_state(state, since)
     return runs
@@ -4335,9 +4394,8 @@ def run_job(job, ecc=None):
             repair_round(key, entry, job["issue"], state, since, ecc or run_ecc, job["review"],
                          [tuple(f) for f in job["findings"]], job["sha"], job["runner"])
     except Exception as e:          # never leave the job to be picked again every pass
-        if isinstance(entry, dict):
-            entry["work_failed_at"] = time.time()
-        log(f"{key}: {step} could not run; retrying in {RETRY_AFTER // 60} minutes: "
+        delay = record_failure(key, entry, "work_failed_at", e) if isinstance(entry, dict) else RETRY_AFTER
+        log(f"{key}: {step} could not run; retrying in {delay // 60} minutes: "
             f"{type(e).__name__}: {short(e, 300)}")
     finally:
         save_state(state, since)
@@ -4518,7 +4576,7 @@ def cmd_code(dry_run=False, limit=None, ecc=None, only=None, review=True, intake
                 step = None if entry.get("coding_note") == ap["plan_digest"] else "note"
             elif current and w.get("status") == "in-progress":
                 step = "interrupted"
-            elif time.time() - entry.get("work_failed_at", 0) < RETRY_AFTER:
+            elif time.time() - entry.get("work_failed_at", 0) < retry_delay(entry):
                 step = None                 # the last try failed for a reason outside the plan (outage, setup)
                 mark(key, "waiting")
             elif current and w.get("status") == "pushed":
@@ -4601,8 +4659,8 @@ def cmd_code(dry_run=False, limit=None, ecc=None, only=None, review=True, intake
                 elif not inline:
                     running[key] = rec
             except (RuntimeError, subprocess.SubprocessError, SystemExit, OSError) as e:
-                entry["work_failed_at"] = time.time()
-                mark(key, "failed", f"{step} could not run; retrying in {RETRY_AFTER // 60} minutes: {e}")
+                delay = record_failure(key, entry, "work_failed_at", e)
+                mark(key, "failed", f"{step} could not run; retrying in {delay // 60} minutes: {e}")
         if not dry_run:
             alert_stalled_failures(state, only)
         if review:                          # step 5, after the coding above: review, one repair round, merge

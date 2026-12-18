@@ -1200,6 +1200,103 @@ class Analyze(unittest.TestCase):
         self.assertNotIn("analysis", self.state())
 
 
+class AnalyzeBackoff(unittest.TestCase):
+    """IWB-02: repeated failures back off, count even though `attempts` is untouched, and alert once at five."""
+    KEY = Analyze.KEY
+    setUp, tearDown, fake_gh, run_pass, state = (Analyze.setUp, Analyze.tearDown, Analyze.fake_gh, Analyze.run_pass,
+                                                  Analyze.state)
+
+    def age(self, seconds):
+        """Make the entry's last failure `seconds` old."""
+        data = json.loads(iwb.STATE.read_text())
+        data[self.KEY]["analysis_failed_at"] = time.time() - seconds
+        iwb.STATE.write_text(json.dumps(data))
+
+    def fail(self, error="boom"):
+        self.answers = [RuntimeError(error)]
+        before = len(self.prompts)
+        self.run_pass()
+        return len(self.prompts) - before
+
+    def test_delay_doubles_to_six_hours_and_never_beats_the_old_hour(self):
+        delays = [iwb.retry_delay({"fail_count": n}) for n in range(1, 9)]
+        self.assertEqual(delays, [3600, 7200, 14400, 21600, 21600, 21600, 21600, 21600])
+        self.assertEqual(iwb.retry_delay({}), iwb.RETRY_AFTER)                  # state from before fail_count
+        for junk in (0, -3, True, "2", None):
+            self.assertEqual(iwb.retry_delay({"fail_count": junk}), iwb.RETRY_AFTER)
+
+    def test_each_failure_counts_and_attempts_stays_untouched(self):
+        self.assertEqual(self.fail(), 1)
+        self.assertEqual(self.state()["fail_count"], 1)
+        self.age(3601)
+        self.assertEqual(self.fail(), 1)
+        e = self.state()
+        self.assertEqual(e["fail_count"], 2)
+        self.assertNotIn("attempts", e)
+
+    def test_second_failure_waits_two_hours(self):
+        self.fail()
+        self.age(3601)
+        self.fail()                                    # fail_count 2: now two hours
+        self.age(3601)
+        self.assertEqual(self.fail(), 0)               # an hour is no longer enough
+        self.age(7201)
+        self.assertEqual(self.fail(), 1)
+        self.assertEqual(self.state()["fail_count"], 3)
+
+    def test_first_transient_failure_retries_in_ten_minutes_then_not_faster_than_before(self):
+        self.fail("HTTP 503 service unavailable")
+        self.assertTrue(self.state()["fail_transient"])
+        self.age(300)
+        self.assertEqual(self.fail(), 0)               # not yet
+        self.age(601)
+        self.assertEqual(self.fail("HTTP 503 service unavailable"), 1)     # the short first retry
+        self.assertEqual(self.state()["fail_count"], 2)
+        self.age(3601)
+        self.assertEqual(self.fail(), 0)               # after the first retry: two hours, never faster than today
+        self.age(7201)
+        self.assertEqual(self.fail(), 1)
+
+    def test_a_usage_limit_is_not_transient(self):
+        self.assertFalse(iwb.transient_error("You've hit your usage limit; 503 from the quota service"))
+        self.assertFalse(iwb.transient_error("rate limit exceeded"))
+        self.assertTrue(iwb.transient_error("timed out after 600s"))
+        self.assertTrue(iwb.transient_error("connection reset by peer"))
+        self.fail("usage limit")
+        self.assertNotIn("fail_transient", self.state())
+        self.age(601)
+        self.assertEqual(self.fail("usage limit"), 0)  # an hour, as before
+
+    def test_one_alert_at_the_fifth_failure(self):
+        for n in range(1, 8):
+            self.age(7 * 3600)
+            self.fail()
+            alerts = [r for r, _ in self.events if r.startswith("[claude-dev-gh] failing:")]
+            self.assertEqual(len(alerts), 1 if n >= 5 else 0, n)
+        self.assertEqual(self.state()["fail_count"], 7)
+
+    def test_success_clears_the_count_and_the_alert_guard(self):
+        for _ in range(5):
+            self.age(7 * 3600)
+            self.fail()
+        self.assertIn("failures", self.state()["alerted_at"])
+        self.age(7 * 3600)
+        self.answers = [answer({"decision": "no_change", "summary": "nothing to do"})]
+        self.run_pass()
+        e = self.state()
+        for f in ("fail_count", "fail_transient", "alerted_at"):
+            self.assertNotIn(f, e)
+
+    def test_state_without_fail_count_still_retries_after_an_hour(self):
+        data = json.loads(iwb.STATE.read_text())
+        data[self.KEY]["analysis_failed_at"] = time.time() - 3500
+        iwb.STATE.write_text(json.dumps(data))
+        self.assertEqual(self.fail(), 0)
+        self.age(3601)
+        self.assertEqual(self.fail(), 1)
+        self.assertEqual(self.state()["fail_count"], 1)
+
+
 class TestCommandReply(unittest.TestCase):
     """command_reply says where a planned issue really stands, in at most two sentences, without free text."""
     REPO = "kennylhilljr/demo"
@@ -6704,6 +6801,28 @@ class StallAlerts(AutoMergeFixture):
         e = self.entry()
         self.assertNotIn("wait_since", e)
         self.assertNotIn("alerted_at", e)
+
+    def test_repair_failures_count_back_off_and_alert_once_at_five(self):
+        self.reviews = [review(HEAD, P2_FINDING)]
+        iwb.orchestrator_drift = lambda: "the orchestrator at /x is at abc, not origin/main (def)"
+        for n in range(1, 7):
+            self.run_pass()
+            self.assertEqual(self.entry()["fail_count"], n)
+            self.patch_entry(work_failed_at=time.time() - 7 * 3600)    # past any backoff
+        self.assertEqual([e for e in self.events if "failing" in e], [f"[claude-dev-gh] failing: {self.KEY}"])
+        self.run_pass()
+        self.assertEqual(self.entry()["fail_count"], 7)
+
+    def test_a_failed_try_waits_the_backoff_not_a_fixed_hour(self):
+        self.reviews = [review(HEAD, P2_FINDING)]
+        iwb.orchestrator_drift = lambda: "the orchestrator at /x is at abc, not origin/main (def)"
+        self.run_pass()
+        self.patch_entry(work_failed_at=time.time() - 3601)
+        self.run_pass()                                              # second failure: waits two hours now
+        self.patch_entry(work_failed_at=time.time() - 3601)
+        self.run_pass()
+        self.assertEqual(self.entry()["fail_count"], 2)              # the hour-old failure did not retry
+        self.assertIn("work_failed_at", self.entry())
 
     def test_state_without_the_new_fields_behaves_as_before(self):
         self.run_pass()

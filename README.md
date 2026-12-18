@@ -208,6 +208,7 @@ The orchestrator is `../openclaw-ecc-orchestrator/bin/ecc` (override with `IWB_E
 ### Stalls, retries and events
 
 - Stalls: when a PR waits for a review of its head for 2 hours, or for checks or mergeability for 6 hours, `iwb` sends one attention alert (`stalled: owner/repo#n`). It records `wait_since` and `alerted_at` in the issue's state entry and clears them when the wait ends. A failed analysis or coding try that nothing has retried for 3 hours (`analysis_failed_at`, `work_failed_at`) also raises one alert. The alert adds no waiting step and changes no label.
+- Retries: each failed analysis, approval, coding or repair try is counted in `fail_count` (separate from `attempts`). The retry waits an hour after the first failure, then two, four and six hours (`min(3600 * 2^n, 6h)`). A first failure that looks transient (timeout, 502, 503, 504, 529, connection reset) retries after ten minutes; a usage limit never counts as transient and keeps its own quota wait. The fifth failure in a row sends one attention alert (`failing: owner/repo#n`). A success clears the count. State files without `fail_count` retry after an hour as before.
 
 ### Talking to the bots
 
