@@ -1755,6 +1755,26 @@ class Approve(unittest.TestCase):
         self.assertIn("Update the README.", seen[0])
         self.assertIn("Make the header match the example.", seen[0])
 
+    def test_codex_preflight_failure_blocks_the_approval(self):
+        # issue #127: Kenny's call: a refused read-only Codex run is reported as bot:blocked, not retried
+        self.plan(code_unit(tier=1))                       # Claude's plan: Codex reviews it
+
+        def refused(*a, **k):
+            raise iwb.CodexConfigError("Codex config outside $CODEX_HOME defines MCP servers (planted)")
+        iwb.run_model = refused
+        with redirect_stderr(io.StringIO()):
+            self.run_pass()
+        (bot, label, body), = self.posts
+        self.assertEqual(label, "bot:blocked")
+        self.assertIn("Approval stopped: Codex config outside $CODEX_HOME defines MCP servers (planted).", body)
+        self.assertIn("/etc/codex/config.toml", body)
+        self.assertNotIn("submodule", body)
+        entry = self.entry()
+        self.assertTrue(entry["blocked"])
+        self.assertNotIn("approval_failed_at", entry)
+        self.assertEqual(len(self.events), 1)
+        self.assertIn("blocked: ", self.events[0])
+
     def plan(self, *units, agent="claude"):
         f = Path(self.tmp.name, "plan.json")
         f.write_text(json.dumps({"units": list(units)}))
@@ -2032,7 +2052,9 @@ class ScanFixture(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.saved = {k: getattr(iwb, k) for k in ("STATE", "CONFIG", "WORK_DIR", "clone", "run_cli", "run_gh_as",
-                                                   "post", "drive_env")}
+                                                   "post", "drive_env", "codex_mcp_servers")}
+        self.mcp_servers, self.preflights = [], []    # what the faked `codex mcp list` reports (#127)
+        iwb.codex_mcp_servers = lambda env, cwd: self.preflights.append((env, cwd)) or list(self.mcp_servers)
         self.saved_attention = iwb.prbot.openclaw_attention
         self.saved_gh_read = iwb.prbot.gh_read
         self.saved_load_config = iwb.prbot.load_config
@@ -2328,6 +2350,35 @@ class Scan(ScanFixture):
         finally:
             held.close()
         self.assertEqual(len(self.cmds), 1)
+
+    def test_codex_scan_refused_by_an_mcp_server_tells_kenny_once(self):
+        # issue #127: a system-layer MCP server stops a Codex scan before codex exec starts; with no issue to label,
+        # OpenClaw hears of it once, until a scan runs again
+        iwb.STATE.write_text(json.dumps({"_last_scan_agent": "claude"}))       # this scan is Codex's
+        self.mcp_servers = ["planted"]
+        code, _ = self.scan(manual=True)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.cmds, [])                                         # codex exec never ran
+        self.assertEqual(len(self.preflights), 1)
+        alerts = [w for w in self.writes if w[0] == "openclaw_attention"]
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("blocked: scan", alerts[0][1][0])
+        self.assertIn("planted", json.dumps(alerts[0][1][1]))
+        state = json.loads(iwb.STATE.read_text())
+        self.assertTrue(state["_scan"][self.REPO]["codex_blocked"])
+        self.assertIn("failed_at", state["_scan"][self.REPO])
+        state["_last_scan_agent"] = "claude"                                     # Codex's turn again
+        iwb.STATE.write_text(json.dumps(state))
+        self.scan(manual=True, force=True)
+        self.assertEqual(len([w for w in self.writes if w[0] == "openclaw_attention"]), 1)   # not again
+        state = json.loads(iwb.STATE.read_text())
+        state["_last_scan_agent"] = "claude"
+        iwb.STATE.write_text(json.dumps(state))
+        self.mcp_servers = []                                                    # the host config was fixed
+        code, _ = self.scan(manual=True, force=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.cmds[0][:2], ["codex", "exec"])
+        self.assertNotIn("codex_blocked", json.loads(iwb.STATE.read_text())["_scan"][self.REPO])
 
     def test_scan_releases_its_lock(self):
         self.scan(force=True)
@@ -3123,7 +3174,15 @@ class ReadOnlyModel(unittest.TestCase):
                 Path(cmd[cmd.index("-o") + 1]).write_text(answer)
             return code, "", "boom"
         # registered after the temporary directory, so the patches are undone before it is removed
+        self.mcp_servers, self.preflights = [], []
+
+        def fake_servers(env, cwd):
+            self.preflights.append({"env": env, "cwd": cwd, "before_exec": not self.calls})
+            if isinstance(self.mcp_servers, BaseException):
+                raise self.mcp_servers
+            return list(self.mcp_servers)
         for name, value in (("run_cli", fake_cli), ("drive_env", lambda: dict(self.ENV)),
+                            ("codex_mcp_servers", fake_servers),
                             ("analysis_model", lambda agent: {"model": "gpt-default", "effort": "high"}),
                             ("CONFIG", Path(self.tmp.name, "config.json")), ("STATE", Path(self.tmp.name, "state.json"))):
             patcher = mock.patch.object(iwb, name, value)
@@ -3189,6 +3248,38 @@ class ReadOnlyModel(unittest.TestCase):
                 self.assertEqual(len(self.calls), 1)
                 self.assertIsolated(self.calls[0]["cmd"])
 
+    def test_preflight_runs_before_every_codex_run(self):
+        # issue #127: the check sees the run's scrubbed environment and clone before codex exec starts
+        self.run_codex()
+        self.run_codex(model={"model": "gpt-review", "effort": "medium"})
+        self.assertEqual(len(self.preflights), 2)
+        self.assertTrue(self.preflights[0]["before_exec"])
+        for p in self.preflights:
+            self.assertEqual(p["env"], self.ENV)
+            self.assertEqual(p["cwd"], str(self.cwd))
+
+    def test_a_planted_system_layer_server_refuses_the_run(self):
+        self.mcp_servers = ["planted"]
+        with self.assertRaises(iwb.CodexConfigError) as e:
+            self.run_codex()
+        self.assertEqual(self.calls, [])                    # codex exec never started
+        self.assertIn("planted", str(e.exception))
+        self.assertIn("outside $CODEX_HOME", str(e.exception))
+        self.assertTrue(issubclass(iwb.CodexConfigError, RuntimeError))
+
+    def test_an_unreadable_listing_refuses_the_run(self):
+        self.mcp_servers = iwb.CodexConfigError("`codex mcp list` failed (exit 1): bad config")
+        with self.assertRaises(iwb.CodexConfigError):
+            self.run_codex()
+        self.assertEqual(self.calls, [])
+
+    def test_claude_runs_no_codex_preflight(self):
+        self.mcp_servers = ["planted"]
+        with mock.patch.object(iwb, "run_cli", lambda cmd, stdin, cwd=None, timeout=None, env=None:
+                               self.calls.append({"cmd": cmd}) or (0, "ok", "")):
+            self.assertEqual(iwb.run_model("claude", "the prompt", "", str(self.cwd)), "ok")
+        self.assertEqual(self.preflights, [])
+
     def test_claude_keeps_its_restrictions(self):
         with mock.patch.object(iwb, "run_cli", lambda cmd, stdin, cwd=None, timeout=None, env=None:
                                self.calls.append({"cmd": cmd}) or (0, "ok", "")):
@@ -3199,6 +3290,102 @@ class ReadOnlyModel(unittest.TestCase):
         self.assertIn("WebSearch", cmd[cmd.index("--disallowedTools") + 1].split())
 
 
+class CodexMcpPreflight(unittest.TestCase):
+    """codex_mcp_servers, the listing behind run_model's Codex preflight (issue #127). `codex mcp list` takes no
+    --ignore-user-config, so it runs with CODEX_HOME at a new empty directory: only the system, managed and MDM
+    layers remain. subprocess.run is faked with codex-cli 0.178.0's real output; the PR for #127 records the check
+    against the real CLI."""
+    ENV = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "CODEX_HOME": "/nonexistent/.codex"}
+    # one server as `codex mcp list --json` prints it (codex-cli 0.178.0), from a planted system layer
+    PLANTED = [{"name": "planted", "enabled": True, "disabled_reason": None,
+                "transport": {"type": "stdio", "command": "/usr/bin/true", "args": [], "env": None, "env_vars": [],
+                              "cwd": None},
+                "startup_timeout_sec": None, "tool_timeout_sec": None, "auth_status": "unsupported"}]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.calls, self.result = [], (0, "[]", "")
+
+        def fake_run(cmd, **kw):
+            home = kw["env"]["CODEX_HOME"]
+            self.calls.append({"cmd": list(cmd), "kw": kw, "home": home, "home_empty": os.listdir(home) == []})
+            if isinstance(self.result, BaseException):
+                raise self.result
+            code, out, err = self.result
+            return subprocess.CompletedProcess(cmd, code, out, err)
+        patcher = mock.patch.object(iwb.subprocess, "run", fake_run)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def servers(self):
+        return iwb.codex_mcp_servers(dict(self.ENV), self.tmp.name)
+
+    def test_no_servers(self):
+        self.assertEqual(self.servers(), [])
+        (call,) = self.calls
+        self.assertEqual(call["cmd"], ["codex", "mcp", "list", "--json", "--disable", "apps", "--disable", "plugins"])
+        kw = call["kw"]
+        self.assertEqual(kw["cwd"], self.tmp.name)
+        self.assertEqual(kw["stdin"], subprocess.DEVNULL)
+        self.assertEqual(kw["timeout"], iwb.CODEX_PREFLIGHT_TIMEOUT)
+        # the user's CODEX_HOME is replaced by a new empty directory, removed afterwards; the rest is unchanged
+        self.assertNotEqual(call["home"], self.ENV["CODEX_HOME"])
+        self.assertTrue(call["home_empty"])
+        self.assertFalse(os.path.exists(call["home"]))
+        self.assertEqual({k: v for k, v in kw["env"].items() if k != "CODEX_HOME"},
+                         {k: v for k, v in self.ENV.items() if k != "CODEX_HOME"})
+
+    def test_planted_system_layer_server_is_listed_and_refused(self):
+        self.result = (0, json.dumps(self.PLANTED), "")
+        self.assertEqual(self.servers(), ["planted"])
+        with self.assertRaises(iwb.CodexConfigError) as e:
+            iwb.codex_preflight(dict(self.ENV), self.tmp.name)
+        self.assertIn("(planted)", str(e.exception))
+
+    def test_a_disabled_server_still_refuses(self):
+        # fail closed: a server switched off in one layer can be switched on in another
+        self.result = (0, json.dumps([{**self.PLANTED[0], "enabled": False}]), "")
+        with self.assertRaises(iwb.CodexConfigError):
+            iwb.codex_preflight(dict(self.ENV), self.tmp.name)
+
+    def test_every_failure_refuses(self):
+        for result in ((1, "", "error: invalid config"), (0, "", ""), (0, "not json", ""), (0, "{}", ""),
+                       (0, '["planted"]', ""), (0, "null", ""),
+                       subprocess.TimeoutExpired(["codex"], 60), FileNotFoundError("codex")):
+            with self.subTest(result=result):
+                self.calls.clear()
+                self.result = result
+                with self.assertRaises(iwb.CodexConfigError):
+                    self.servers()
+                self.assertFalse(os.path.exists(self.calls[0]["home"]))
+
+    def test_token_shaped_output_is_redacted(self):
+        self.result = (1, "", "error: ghp_" + "a" * 36)
+        with self.assertRaises(iwb.CodexConfigError) as e:
+            self.servers()
+        self.assertNotIn("ghp_" + "a" * 36, str(e.exception))
+
+    def test_analysis_blocks_the_issue(self):
+        posts, alerts, logs = [], [], []
+        entry = {}
+        job = {"key": "o/r#3", "entry": entry, "repo": "o/r", "number": "3", "issue": {"title": "T"},
+               "digest": "d", "replan_at": 0, "bot": "codex-dev", "model": "m"}
+        err = iwb.CodexConfigError("Codex config outside $CODEX_HOME defines MCP servers (planted)")
+        with mock.patch.object(iwb, "post", lambda bot, repo, n, body, label: posts.append((body, label)) or "u"), \
+                mock.patch.object(iwb, "attention", lambda *a: alerts.append(a)), \
+                mock.patch.object(iwb, "log", logs.append):
+            iwb.finish_analysis(job, None, err, False)
+        (body, label), = posts
+        self.assertEqual(label, "bot:blocked")
+        self.assertIn("Analysis stopped: Codex config outside $CODEX_HOME defines MCP servers (planted).", body)
+        self.assertIn("/etc/codex/config.toml", body)
+        self.assertNotIn("submodule", body)
+        self.assertTrue(entry["blocked"])
+        self.assertNotIn("analysis_failed_at", entry)
+        self.assertEqual(len(alerts), 1)
+
+
 class ScanDocs(unittest.TestCase):
     """README.md and DESIGN.md each document iwb scan on their own; neither may leave a part of it out."""
     PHRASES = ("iwb scan", "scan_repos", "off by default", "scan_interval_days", "default 7", "failed_at",
@@ -3207,7 +3394,8 @@ class ScanDocs(unittest.TestCase):
                "highest confidence", "bot:proposed", "<!-- iwb-scan:<fingerprint> -->", "open or closed",
                "never filed blind", "bot:work", "iwb-scan-meta", "compatible", "at most 8", "split by area",
                "checklist", "scan lock", "--tools", "disableAllHooks", "--ignore-user-config",
-               'web_search="disabled"', "--disable apps", "--disable plugins")
+               'web_search="disabled"', "--disable apps", "--disable plugins", "codex mcp list --json",
+               "bot:blocked")
 
     def check(self, name):
         text = (ROOT / name).read_text()
