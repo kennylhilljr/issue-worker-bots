@@ -290,8 +290,41 @@ def open_issues(repo):
                     "--jq", ".[] | select(.pull_request | not)"])
 
 
-def label_added_by(repo, number, label):
-    """Login of whoever most recently added this label, read from the issue's history."""
+LABEL_CACHE_MIN_AGE = 120     # seconds an issue must have been unchanged before who-labeled-it is cached
+LABEL_CACHE_KEEP = 30 * 86400
+
+
+def label_added_by(repo, number, label, cache=None, stamp=None):
+    """Login of whoever most recently added this label, read from the issue's history. With `cache` (a dict that
+    outlives the pass, state["_label_actor"]) and `stamp` (the issue's updated_at, which GitHub moves whenever a
+    label changes), the answer is kept per repo#n and reused while the stamp is the same, so an issue that stays
+    refused costs no request on later passes. An issue changed in the last LABEL_CACHE_MIN_AGE seconds is never
+    cached: a label added in the same second as the read could be missed."""
+    ck = f"{repo}#{number}:{label}"
+    usable = cache is not None and isinstance(stamp, str)
+    if usable:
+        hit = cache.get(ck)
+        if isinstance(hit, dict) and hit.get("at") == stamp and "who" in hit:
+            return hit["who"]
+    who = fetch_label_actor(repo, number, label)
+    if usable:
+        try:
+            old_enough = time.time() - iso_epoch(stamp) >= LABEL_CACHE_MIN_AGE
+        except ValueError:
+            old_enough = False
+        if old_enough:
+            cache[ck] = {"at": stamp, "who": who, "seen": time.time()}
+    return who
+
+
+def prune_label_cache(cache, now=None):
+    """Drop cached entries not used for LABEL_CACHE_KEEP seconds."""
+    now = now or time.time()
+    for ck in [k for k, v in cache.items() if not isinstance(v, dict) or now - v.get("seen", 0) > LABEL_CACHE_KEEP]:
+        del cache[ck]
+
+
+def fetch_label_actor(repo, number, label):
     events = gh_json(["api", f"repos/{repo}/issues/{number}/events?per_page=100", "--paginate",
                       "--jq", '.[] | select(.event == "labeled") | {label: .label.name, actor: .actor.login}'])
     who = [e["actor"] for e in events if e["label"] == label]
@@ -310,10 +343,12 @@ def trusted_openers(owner):
     return {owner, *extra}
 
 
-def qualifies(repo, issue, owner, bot_logins=()):
+def qualifies(repo, issue, owner, bot_logins=(), trusted=None, refused=None, label_cache=None):
     """(True, reason) if the bots may work on this issue, else (False, reason). Only the owner can add bot:work.
     An issue a worker bot opened (one `iwb scan` filed, labeled bot:proposed) waits for the owner's bot:work, even
-    when its opener is listed in trusted_openers."""
+    when its opener is listed in trusted_openers. `trusted` is trusted_openers(owner) when the caller loaded it once
+    for the pass. `refused`, a dict, counts by login the issues refused as untrusted (the opener, or whoever added
+    bot:work). `label_cache`: see label_added_by."""
     labels = {l["name"] for l in issue.get("labels", [])}
     if "bot:skip" in labels or "bot:stop" in labels:
         return False, "labeled bot:skip or bot:stop"
@@ -323,13 +358,18 @@ def qualifies(repo, issue, owner, bot_logins=()):
     proposed = PROPOSED[0] in labels or opener in bot_logins
     if proposed and "bot:work" not in labels:
         return False, f"proposed by {opener}; waits for {owner} to add bot:work"
-    if opener in trusted_openers(owner) and not proposed:
+    if opener in (trusted_openers(owner) if trusted is None else trusted) and not proposed:
         return True, f"opened by {opener}"
     if "bot:work" in labels:
-        who = label_added_by(repo, issue["number"], "bot:work")
+        who = label_added_by(repo, issue["number"], "bot:work") if label_cache is None else \
+            label_added_by(repo, issue["number"], "bot:work", label_cache, issue.get("updated_at"))
         if who == owner:
             return True, f"bot:work added by {owner}"
+        if refused is not None:
+            refused[who or "unknown"] = refused.get(who or "unknown", 0) + 1
         return False, f"bot:work added by {who or 'unknown'}, not {owner}"
+    if refused is not None:
+        refused[opener] = refused.get(opener, 0) + 1
     return False, f"opened by {issue['user']['login']}, not {owner}"
 
 
@@ -375,6 +415,28 @@ def queued_issues(repo, only):
     return found
 
 
+def report_untrusted(state, refused, bot, dry_run):
+    """Log one line counting the issues this pass refused as untrusted, by login, and alert once per bot-shaped
+    login (a name ending in [bot]) that was refused: the guard is state["_untrusted_alerted"], so a bot that keeps
+    opening issues is reported on its first one only. A dry run alerts and records nothing."""
+    if not refused:
+        return
+    total = sum(refused.values())
+    log(f"intake refused {total} issue{'s' if total != 1 else ''} as untrusted: "
+        + ", ".join(f"{login} ({n})" for login, n in sorted(refused.items())))
+    if dry_run:
+        return
+    done = state.get("_untrusted_alerted") if isinstance(state.get("_untrusted_alerted"), dict) else {}
+    new = sorted(l for l in refused if l.endswith("[bot]") and l not in done)
+    for login in new:
+        attention(bot, f"untrusted bot login refused: {login}",
+                  {"login": login, "issues": refused[login],
+                   "fix": 'add the login to "trusted_openers" in config.json if it should be picked up'})
+        done[login] = time.time()
+    if new:
+        state["_untrusted_alerted"] = done
+
+
 def cmd_intake(dry_run=False, baseline=False, limit=LIMIT, only=None, repo_filter=None, listed=None):
     """`only`: a set of "owner/repo#n" keys to look at instead of every open issue (tick --from-queue).
     `listed`: a dict this pass fills with repository -> whether its issues could be read (a sweep's own record)."""
@@ -389,6 +451,9 @@ def cmd_intake(dry_run=False, baseline=False, limit=LIMIT, only=None, repo_filte
     owner = cfg[bots[0]]["owner"]
     bot_logins = {cfg[b]["slug"] + "[bot]" for b in bots}
     installed = {b: prbot.installed_repos(b) for b in bots}
+    trusted = trusted_openers(owner)          # config.json is read once for the whole pass
+    label_cache = state.get("_label_actor") if isinstance(state.get("_label_actor"), dict) else {}
+    refused = {}                              # login -> issues refused as untrusted in this pass
     picked = 0
     repos = set().union(*installed.values())
     if only is not None:
@@ -417,7 +482,7 @@ def cmd_intake(dry_run=False, baseline=False, limit=LIMIT, only=None, repo_filte
                 log(f"{key}: marked as seen; it will not be picked up")
                 continue
             try:
-                ok, reason = qualifies(repo, issue, owner, bot_logins)
+                ok, reason = qualifies(repo, issue, owner, bot_logins, trusted, refused, label_cache)
                 if not ok:
                     continue
                 if already_commented(repo, issue["number"], bot_logins):
@@ -448,7 +513,13 @@ def cmd_intake(dry_run=False, baseline=False, limit=LIMIT, only=None, repo_filte
             state["_last_agent"] = agent
             record_event(key, "intake", "picked-up", state[key])
             log(f"{key}: picked up by {WORKERS[agent]}-gh ({reason}) {url}")
+    report_untrusted(state, refused, bots[0], dry_run)
     if not dry_run:
+        prune_label_cache(label_cache)
+        if label_cache:
+            state["_label_actor"] = label_cache
+        else:
+            state.pop("_label_actor", None)
         save_state(state, since)
     log(f"pass done: {picked} issue{'s' if picked != 1 else ''} {'would be ' if dry_run else ''}picked up")
     return 0

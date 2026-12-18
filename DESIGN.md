@@ -221,6 +221,8 @@ Scope at the gate. `pr_gate` runs `scope_problems` over the PR's changed files (
 
 Alerts are not lost. `attention()` hands the alert to `prbot.openclaw_attention`; a `False` result (or an exception) appends the event to `attention-fallback.jsonl`, so a closed OpenClaw gateway leaves a record. A queue file moved to the rejected folder calls `attention()` once with the reason, since launchd stops seeing it once it leaves the queue. Exceptions that a pass catches broadly now keep their traceback in a per-run file under the state directory's `logs/` (secrets removed, mode 0600); the log line keeps the short message and the path.
 
+Intake trust is visible. Intake already refused issues from accounts that are not the owner or in `trusted_openers`; it now says so. `qualifies` counts each refusal under the login at fault, `cmd_intake` logs the per-pass counts, and the first refusal of a bot-shaped login sends one alert (persisted in `_untrusted_alerted`). A pass loads the trusted set once and passes it down. `label_added_by` keeps its answer per `repo#n:label` in `_label_actor`, keyed by the issue's `updated_at`, which GitHub moves when a label changes; entries are used only for issues unchanged for at least two minutes and are dropped after 30 days unused. A cache hit saves the paginated events request, and any change to the issue misses.
+
 ## Budgets and limits
 
 | Limit | Default | On reaching it |

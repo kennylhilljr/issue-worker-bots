@@ -7368,6 +7368,120 @@ class CrashLogs(unittest.TestCase):
         self.assertIn("in boom", files[0].read_text())
 
 
+class IntakeTrust(unittest.TestCase):
+    """IWB-07: refused untrusted issues are counted by login, bot logins alert once, config is read once per pass,
+    and who-added-bot:work is cached while the issue is unchanged."""
+    setUp0, tearDown0, fake_gh0, run_pass = Intake.setUp, Intake.tearDown, Intake.fake_gh, Intake.run_pass
+    OLD = "2026-01-01T00:00:00Z"
+
+    def setUp(self):
+        self.setUp0()
+        self.addCleanup(self.tearDown0)
+        saved = (iwb.CONFIG, iwb.prbot.openclaw_attention, iwb.trusted_openers, iwb.prbot.bot_config)
+        self.addCleanup(lambda: (setattr(iwb, "CONFIG", saved[0]), setattr(iwb.prbot, "openclaw_attention", saved[1]),
+                                 setattr(iwb, "trusted_openers", saved[2]), setattr(iwb.prbot, "bot_config", saved[3])))
+        iwb.CONFIG = Path(self.tmp.name, "config.json")
+        iwb.prbot.bot_config = lambda bot: {"slug": bot + "-gh"}
+        self.alerts, self.event_reads, self.config_reads = [], [], []
+        iwb.prbot.openclaw_attention = lambda r, d: self.alerts.append((r, d)) or True
+        real = iwb.trusted_openers
+        iwb.trusted_openers = lambda owner: self.config_reads.append(owner) or real(owner)
+
+    def fake_gh(self, args):
+        if "/events" in args[1]:
+            self.event_reads.append(args[1])
+        return self.fake_gh0(args)
+
+    def state(self):
+        return json.loads(iwb.STATE.read_text())
+
+    def test_config_is_read_once_per_pass_however_many_issues(self):
+        self.issues = [issue(n, user=f"stranger{n}") for n in range(1, 6)]
+        self.run_pass()
+        self.assertEqual(len(self.config_reads), 1)
+
+    def test_qualifies_uses_the_trusted_set_it_is_given(self):
+        iwb.trusted_openers = lambda owner: self.fail("config must not be read again")
+        ok, _ = iwb.qualifies("kennylhilljr/demo", issue(1, user="helper[bot]"),
+                              OWNER, trusted={OWNER, "helper[bot]"})
+        self.assertTrue(ok)
+
+    def test_the_pass_counts_refusals_by_login(self):
+        self.issues = [issue(1, user="stranger"), issue(2, user="stranger"), issue(3, user="other"), issue(4)]
+        out = self.run_pass()
+        self.assertIn("intake refused 3 issues as untrusted: other (1), stranger (2)", out)
+        self.assertEqual([n for n, _ in self.picked], [4])
+        self.assertEqual(self.alerts, [])                              # people are counted, never alerted
+
+    def test_nothing_refused_logs_no_summary(self):
+        self.issues = [issue(1)]
+        self.assertNotIn("refused", self.run_pass())
+
+    def test_a_bot_shaped_login_alerts_once_across_passes(self):
+        self.issues = [issue(1, user="dependabot[bot]"), issue(2, user="dependabot[bot]"),
+                       issue(3, user="renovate[bot]")]
+        self.run_pass()
+        self.assertEqual(sorted(r for r, _ in self.alerts),
+                         ["[claude-dev-gh] untrusted bot login refused: dependabot[bot]",
+                          "[claude-dev-gh] untrusted bot login refused: renovate[bot]"])
+        self.assertEqual([d["issues"] for _, d in sorted(self.alerts)], [2, 1])
+        self.run_pass()
+        self.issues.append(issue(4, user="dependabot[bot]"))
+        self.run_pass()
+        self.assertEqual(len(self.alerts), 2)                          # still once per login
+        self.assertEqual(sorted(self.state()["_untrusted_alerted"]), ["dependabot[bot]", "renovate[bot]"])
+
+    def test_a_dry_run_alerts_and_records_nothing(self):
+        self.issues = [issue(1, user="dependabot[bot]")]
+        out = self.run_pass(dry_run=True)
+        self.assertIn("refused 1 issue as untrusted: dependabot[bot] (1)", out)
+        self.assertEqual(self.alerts, [])
+        self.assertFalse(iwb.STATE.exists())
+
+    def test_a_bot_that_adds_bot_work_is_counted_under_its_login(self):
+        self.issues = [issue(1, user="stranger", labels=["bot:work"])]
+        self.events = {1: [("bot:work", "helper[bot]")]}
+        out = self.run_pass()
+        self.assertIn("helper[bot] (1)", out)
+        self.assertEqual([r for r, _ in self.alerts], ["[claude-dev-gh] untrusted bot login refused: helper[bot]"])
+
+    def test_who_labeled_is_cached_while_the_issue_is_unchanged(self):
+        self.issues = [{**issue(1, user="stranger", labels=["bot:work"]), "updated_at": self.OLD}]
+        self.events = {1: [("bot:work", "stranger")]}
+        self.run_pass()
+        self.run_pass()
+        self.run_pass()
+        self.assertEqual(len(self.event_reads), 1)
+        self.assertEqual(list(self.state()["_label_actor"].values())[0]["who"], "stranger")
+        self.issues[0]["updated_at"] = "2026-02-02T00:00:00Z"          # a label (or anything) changed
+        self.events = {1: [("bot:work", OWNER)]}
+        self.run_pass()
+        self.assertEqual(len(self.event_reads), 2)
+        self.assertEqual([n for n, _ in self.picked], [1])             # the owner's label now counts
+
+    def test_a_recently_changed_issue_is_never_cached(self):
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        self.issues = [{**issue(1, user="stranger", labels=["bot:work"]), "updated_at": now}]
+        self.events = {1: [("bot:work", "stranger")]}
+        self.run_pass()
+        self.run_pass()
+        self.assertEqual(len(self.event_reads), 2)
+        self.assertNotIn("_label_actor", self.state())
+
+    def test_an_issue_with_no_updated_at_is_not_cached(self):
+        self.issues = [issue(1, user="stranger", labels=["bot:work"])]
+        self.events = {1: [("bot:work", "stranger")]}
+        self.run_pass()
+        self.run_pass()
+        self.assertEqual(len(self.event_reads), 2)
+
+    def test_old_cache_entries_are_pruned(self):
+        cache = {"o/r#1:bot:work": {"at": self.OLD, "who": "x", "seen": 1.0},
+                 "o/r#2:bot:work": {"at": self.OLD, "who": "y", "seen": time.time()}, "o/r#3:bot:work": "junk"}
+        iwb.prune_label_cache(cache)
+        self.assertEqual(list(cache), ["o/r#2:bot:work"])
+
+
 class ReviewFindings(unittest.TestCase):
     def test_list_items_headings_and_fences(self):
         body = review(HEAD, "Overall fine.\n\n" + P2_FINDING + "\n  more detail\n" + P3_FINDING + "\n\n---\n\n"
