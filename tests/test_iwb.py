@@ -3310,14 +3310,20 @@ class CodexMcpPreflight(unittest.TestCase):
         (self.real / "auth.lock").write_text("")
         (self.real / "config.toml").write_text('[mcp_servers.user]\ncommand = "/usr/bin/false"\n')
         self.env = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "CODEX_HOME": str(self.real)}
-        self.calls, self.result = [], (0, "[]", "")
+        self.calls, self.result, self.login, self.logins = [], (0, "[]", ""), (0, "Logged in using ChatGPT", ""), []
 
         def fake_cli(cmd, stdin, cwd=None, timeout=None, env=None):
             home = Path(env["CODEX_HOME"])
+            if cmd[:3] == ["codex", "login", "status"]:
+                self.logins.append({"cmd": list(cmd), "cwd": cwd, "timeout": timeout, "env": env})
+                return self.login
+            self.assertEqual(len(self.logins), len(self.calls) + 1)  # signed in first, in the same home
+            self.assertEqual(self.logins[-1]["env"], env)
             self.calls.append({"cmd": list(cmd), "stdin": stdin, "cwd": cwd, "timeout": timeout, "env": env,
                                "home": home, "listing": sorted(os.listdir(home)),
                                "links": {n: os.readlink(home / n) for n in os.listdir(home)
-                                         if (home / n).is_symlink()}})
+                                         if (home / n).is_symlink()},
+                               "dangling": sorted(n for n in os.listdir(home) if not (home / n).exists())})
             if isinstance(self.result, BaseException):
                 raise self.result
             return self.result
@@ -3338,6 +3344,7 @@ class CodexMcpPreflight(unittest.TestCase):
         # a new CODEX_HOME with the login linked in, and no config.toml; the rest of the environment is unchanged
         self.assertNotEqual(call["home"], self.real)
         self.assertEqual(call["listing"], ["auth.json", "auth.lock"])
+        self.assertEqual(call["dangling"], [])
         self.assertEqual(call["links"], {"auth.json": str(self.real / "auth.json"),
                                          "auth.lock": str(self.real / "auth.lock")})
         self.assertEqual({k: v for k, v in call["env"].items() if k != "CODEX_HOME"},
@@ -3347,11 +3354,34 @@ class CodexMcpPreflight(unittest.TestCase):
         self.assertEqual((self.real / "auth.json").read_text(), '{"login": "kept"}')
         self.assertTrue((self.real / "auth.lock").exists())
 
+    def test_missing_lock_is_linked_dangling(self):
+        # Codex creates auth.lock through the link, in the real home, so refreshes stay serialized with other runs
+        (self.real / "auth.lock").unlink()
+        self.servers()
+        self.assertEqual(self.calls[0]["links"]["auth.lock"], str(self.real / "auth.lock"))
+        self.assertEqual(self.calls[0]["dangling"], ["auth.lock"])
+        self.assertFalse((self.real / "auth.lock").exists())
+
     def test_no_login_links_nothing(self):
         (self.real / "auth.json").unlink()
         (self.real / "auth.lock").unlink()
         self.servers()
         self.assertEqual(self.calls[0]["listing"], [])
+
+    def test_a_signed_out_probe_refuses(self):
+        # a login the probe can't see (no auth.json, or one kept in the keyring under the real home's key) would
+        # hide cloud-managed config, so the run is refused before `codex mcp list`
+        self.login = (1, "Not logged in", "")
+        with self.assertRaises(iwb.CodexConfigError) as e:
+            self.servers()
+        self.assertIn("not signed in", str(e.exception))
+        self.assertEqual(self.calls, [])
+        (login,) = self.logins
+        self.assertEqual(login["cmd"], ["codex", "login", "status"])
+        self.assertEqual(login["cwd"], self.tmp.name)
+        self.assertEqual(login["timeout"], iwb.CODEX_PREFLIGHT_TIMEOUT)
+        self.assertFalse(Path(login["env"]["CODEX_HOME"]).exists())
+        self.assertTrue((self.real / "auth.json").exists())
 
     def test_default_codex_home_is_under_home(self):
         home = Path(self.tmp.name, "user")
@@ -3359,7 +3389,8 @@ class CodexMcpPreflight(unittest.TestCase):
         (home / ".codex" / "auth.json").write_text("{}")
         self.env = {"PATH": "/usr/bin:/bin", "HOME": str(home)}
         self.servers()
-        self.assertEqual(self.calls[0]["links"], {"auth.json": str(home / ".codex" / "auth.json")})
+        self.assertEqual(self.calls[0]["links"], {"auth.json": str(home / ".codex" / "auth.json"),
+                                                  "auth.lock": str(home / ".codex" / "auth.lock")})
 
     def test_planted_system_layer_server_is_listed_and_refused(self):
         self.result = (0, json.dumps(self.PLANTED), "")
@@ -3380,6 +3411,7 @@ class CodexMcpPreflight(unittest.TestCase):
                        RuntimeError("codex timed out after 1 minutes"), FileNotFoundError("codex")):
             with self.subTest(result=result):
                 self.calls.clear()
+                self.logins.clear()
                 self.result = result
                 with self.assertRaises(iwb.CodexConfigError):
                     self.servers()

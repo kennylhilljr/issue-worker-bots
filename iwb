@@ -785,7 +785,8 @@ def step_blocked(entry, bot, repo, number, title, marker, step, err):
     bot:blocked starts again from analysis."""
     if isinstance(err, CodexConfigError):
         fix = ("Read-only Codex runs refuse MCP servers from a system or managed Codex config (such as "
-               "`/etc/codex/config.toml`); remove them on the host that runs iwb.")
+               "`/etc/codex/config.toml`), and need a preflight that can list them signed in with "
+               "`$CODEX_HOME/auth.json`; fix that on the host that runs iwb.")
     else:
         fix = (f"The `.agents/skills/shared` submodule must point at `{CATALOG_URL}` and be pinned to a commit "
                f"with `catalog.json`.")
@@ -833,20 +834,30 @@ def codex_mcp_servers(env, cwd):
     """Names of the MCP servers a `codex exec --ignore-user-config` run in `cwd` would load: those from every config
     layer but the user's (a system /etc/codex/config.toml, managed_config.toml, an MDM profile, cloud-managed config
     for the signed-in workspace). `codex mcp list` takes no --ignore-user-config, so it runs with CODEX_HOME set to a
-    new directory holding only symlinks to the login (auth.json, and auth.lock so a token refresh is serialized with
-    other runs; Codex writes through a credential symlink to its target), with CODEX_ISOLATION's feature flags. It
-    runs through run_cli, so a timeout kills Codex's whole process group. Raises CodexConfigError when the list
-    fails or isn't the JSON list it prints (codex-cli 0.178.0: [] with no servers, else objects with a "name"),
-    so an unreadable config never passes."""
+    new directory holding only symlinks to the login (auth.json, and auth.lock, dangling if Codex hasn't made it
+    yet, so a token refresh is serialized with other runs; Codex writes through a credential symlink to its target),
+    with CODEX_ISOLATION's feature flags. Cloud-managed config needs the login, so the probe must be signed in
+    (`codex login status`): a login it can't see, such as one kept only in the keyring under the real home's key,
+    refuses the run. Both run through run_cli, so a timeout kills Codex's whole process group. Raises
+    CodexConfigError when either fails or the list isn't the JSON list it prints (codex-cli 0.178.0: [] with no
+    servers, else objects with a "name"), so an unreadable config never passes."""
     real = Path(env.get("CODEX_HOME") or Path(env.get("HOME") or Path.home(), ".codex"))
     home = tempfile.mkdtemp(prefix="iwb-codex-home-")
+    probe = {**env, "CODEX_HOME": home}
     try:
-        for name in ("auth.json", "auth.lock"):
-            if (real / name).is_file():
+        if (real / "auth.json").is_file():
+            for name in ("auth.json", "auth.lock"):
                 os.symlink(real / name, Path(home, name))
+        code, out, err = run_cli(["codex", "login", "status"], "", cwd=cwd, timeout=CODEX_PREFLIGHT_TIMEOUT,
+                                 env=probe)
+        if code != 0:
+            raise CodexConfigError(f"the preflight is not signed in to Codex with {real / 'auth.json'} "
+                                   f"(exit {code}: {short(err or out, 100)}), so it can't see cloud-managed config")
         code, out, err = run_cli(["codex", "mcp", "list", "--json", "--disable", "apps", "--disable", "plugins"],
-                                 "", cwd=cwd, timeout=CODEX_PREFLIGHT_TIMEOUT, env={**env, "CODEX_HOME": home})
+                                 "", cwd=cwd, timeout=CODEX_PREFLIGHT_TIMEOUT, env=probe)
     except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+        if isinstance(e, CodexConfigError):
+            raise
         raise CodexConfigError(f"`codex mcp list` could not run: {short(e, 200)}")
     finally:
         shutil.rmtree(home, ignore_errors=True)       # removes the symlinks, never their targets
