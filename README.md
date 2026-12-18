@@ -205,6 +205,10 @@ Each run also gets an orchestrator policy, `~/.local/state/issue-worker-bots/rep
 
 The orchestrator is `../openclaw-ecc-orchestrator/bin/ecc` (override with `IWB_ECC`). Before coding, `iwb` fetches that checkout (or `ecc_path` from `config.json`). If it is on branch `main`, has no changes to tracked files (untracked files are fine) and is only behind `origin/main`, `iwb` fast-forwards it with `git merge --ff-only` and logs it. Otherwise, if `HEAD` is not `origin/main`, coding waits with a log line saying so; `iwb` never resets, stashes or switches branches there. Its state, worktrees and `iwb`'s clones live in `~/.local/state/issue-worker-bots/` (override with `IWB_WORK`), apart from Kenny's own orchestrator runs.
 
+### Stalls, retries and events
+
+- Stalls: when a PR waits for a review of its head for 2 hours, or for checks or mergeability for 6 hours, `iwb` sends one attention alert (`stalled: owner/repo#n`). It records `wait_since` and `alerted_at` in the issue's state entry and clears them when the wait ends. A failed analysis or coding try that nothing has retried for 3 hours (`analysis_failed_at`, `work_failed_at`) also raises one alert. The alert adds no waiting step and changes no label.
+
 ### Talking to the bots
 
 Comment on an issue the bots picked up. Comments from Kenny and trusted openers are read on the next pass; everyone else's are ignored.

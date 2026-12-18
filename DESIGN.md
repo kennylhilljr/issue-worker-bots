@@ -207,6 +207,10 @@ Two cautions:
 - **Subscription quota is the real budget.** Analysis and approval on the frontier models spend quota fastest, so each runs once per version of a plan, and re-analysis only happens on the triggers listed under "Coming back to an issue".
 - **Measure before trusting the table.** The tiers above are a starting point. After the first 20 or so issues, compare escalation rates per tier: a tier that escalates most of the time should start one tier higher, and one that never escalates might drop a tier.
 
+## Stalls, retries and events
+
+Waiting without noise was the gap: a PR that waits only logged a line. `iwb` now records `wait_since` in the issue's state entry on the first wait of a pass and removes it on any other outcome. Past 2 hours without a review of the head, or 6 hours for running checks or an unknown mergeability, it sends one attention alert guarded by `alerted_at`. Entries whose `analysis_failed_at` or `work_failed_at` is older than 3 hours with nothing since (no newer analysis, the plan still waiting to be coded) raise one alert too. Alerts add no step, no label and no API call, and a failure to send one never reaches the pass. State files without these fields behave as before.
+
 ## Budgets and limits
 
 | Limit | Default | On reaching it |

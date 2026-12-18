@@ -1238,6 +1238,8 @@ def cmd_analyze(dry_run=False, limit=None, only=None, repo_filter=None):
                      "revision_pending": revision_pending(entry)})
     try:
         finish_analyses(jobs, run_parallel(analyze_one, jobs, limit), dry_run)
+        if not dry_run:
+            alert_stalled_failures(state, only)
     finally:                                  # a post failing part way never loses the answers posted before it
         if not dry_run:
             save_state(state, since)
@@ -3631,6 +3633,87 @@ def pr_facts(repo, url):
             "checks": checks}
 
 
+STALL_REVIEW = 2 * 3600     # a PR waiting this long for the review of its head raises one alert
+STALL_CHECKS = 6 * 3600     # the same for checks still running or GitHub still working out mergeability
+STALL_FAILED = 3 * 3600     # a failed analysis or coding try that nothing has retried for this long
+
+
+def alerted_once(entry, kind):
+    """True when the `kind` alert was already sent for this entry; entry["alerted_at"] is {kind: time}."""
+    return isinstance(entry.get("alerted_at"), dict) and kind in entry["alerted_at"]
+
+
+def set_alerted(entry, kind, now=None):
+    if not isinstance(entry.get("alerted_at"), dict):
+        entry["alerted_at"] = {}
+    entry["alerted_at"][kind] = now or time.time()
+
+
+def clear_alerted(entry, kind):
+    if isinstance(entry.get("alerted_at"), dict):
+        entry["alerted_at"].pop(kind, None)
+        if not entry["alerted_at"]:
+            entry.pop("alerted_at")
+
+
+def stall_alert(key, entry, kind, bot, why, detail):
+    """One attention alert per stall: guarded by entry["alerted_at"][kind], which stays until the stall ends. A
+    failure to send it is logged and never reaches the pass."""
+    if alerted_once(entry, kind):
+        return False
+    set_alerted(entry, kind)
+    try:
+        attention(bot, f"stalled: {key}", {"why": short(why, 300), **detail})
+    except Exception as e:
+        log(f"{key}: could not send the stall alert: {type(e).__name__}: {short(e, 200)}")
+    return True
+
+
+def note_wait(key, entry, detail, now=None):
+    """The PR waits: record when the wait began, and alert once when it outlasts its reason's threshold
+    (STALL_REVIEW for a missing review of the head, STALL_CHECKS for checks or mergeability). No step is added."""
+    now = now or time.time()
+    began = entry.get("wait_since")
+    if not isinstance(began, (int, float)) or isinstance(began, bool):
+        entry["wait_since"] = began = now
+    limit = STALL_REVIEW if str(detail).startswith("no review") else STALL_CHECKS
+    if now - began >= limit:
+        w = entry.get("work") or {}
+        stall_alert(key, entry, "stall", WORKERS[entry["agent"]], f"the PR has waited {int((now - began) // 3600)}h: "
+                    f"{detail}", {"url": w.get("pr", ""), "since": began})
+
+
+def end_wait(entry):
+    """The PR no longer waits: forget when the wait began, so a later wait counts from its own start."""
+    entry.pop("wait_since", None)
+    clear_alerted(entry, "stall")
+
+
+def alert_stalled_failures(state, only=None, now=None):
+    """Alert once per entry whose last failed try (analysis_failed_at, or work_failed_at before a PR exists) is
+    older than STALL_FAILED with nothing since: no analysis newer than the failure, the plan still waiting to be
+    coded. A retry that fails again refreshes the timestamp, so only a try nothing retried gets here."""
+    now = now or time.time()
+    for key, entry in state.items():
+        if key.startswith("_") or not isinstance(entry, dict) or "agent" not in entry \
+                or only is not None and key not in only or entry.get("blocked") or entry.get("closed"):
+            continue
+        failed = entry.get("analysis_failed_at")
+        stuck = None
+        if isinstance(failed, (int, float)) and now - failed >= STALL_FAILED \
+                and (entry.get("analysis") or {}).get("at", 0) < failed:
+            stuck = ("analysis_failed_at", failed)
+        w = entry.get("work") or {}
+        failed = entry.get("work_failed_at")
+        if stuck is None and isinstance(failed, (int, float)) and now - failed >= STALL_FAILED \
+                and w.get("status") in (None, "approved", "in-progress", "pushed", "stopped", "quota"):
+            stuck = ("work_failed_at", failed)
+        if stuck:
+            stall_alert(key, entry, "stall_failed", WORKERS[entry["agent"]],
+                        f"the last try failed {int((now - stuck[1]) // 3600)}h ago and nothing has retried it",
+                        {"field": stuck[0], "since": stuck[1]})
+
+
 def pr_gate(entry, facts, repo, worker_login, reviewer_login):
     """What to do with a worker's open PR: ("merged" | "closed" | "wait" | "kenny", why), ("repair", (review,
     findings)), or ("accept", (review, P3 findings)) when everything but the acceptance run on the head passed."""
@@ -4003,9 +4086,12 @@ def review_prs(keys, state, since, ecc, dry_run, runs, limit, conf, running=None
         if dry_run:
             log(f"{key}: PR {w['pr']}: would {action}")
             continue
+        if action != "wait":
+            end_wait(entry)
         try:
             if action == "wait":
                 log(f"{key}: PR waits: {detail}")
+                note_wait(key, entry, detail)
             elif action == "merged":
                 mark_landed(key, entry, "merged", detail)
             elif action == "issue-closed":
@@ -4517,6 +4603,8 @@ def cmd_code(dry_run=False, limit=None, ecc=None, only=None, review=True, intake
             except (RuntimeError, subprocess.SubprocessError, SystemExit, OSError) as e:
                 entry["work_failed_at"] = time.time()
                 mark(key, "failed", f"{step} could not run; retrying in {RETRY_AFTER // 60} minutes: {e}")
+        if not dry_run:
+            alert_stalled_failures(state, only)
         if review:                          # step 5, after the coding above: review, one repair round, merge
             prs = [k for k in prs_to_review(state, conf) if (only is None or k in only) and k not in running]
             runs = review_prs(prs, state, since, ecc, dry_run, runs, limit, conf, running, inline)

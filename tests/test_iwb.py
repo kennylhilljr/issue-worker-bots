@@ -6103,8 +6103,8 @@ P2_FINDING = ("- **P2 — `src/parser.py:12`: an empty line crashes `parse`.** `
 P3_FINDING = "- **P3 — `src/parser.py:30`: the docstring says list, the function returns a tuple.**"
 
 
-class AutoMerge(unittest.TestCase):
-    """Step 5: the gated merge and the one repair round. GitHub, the orchestrator and git are faked."""
+class AutoMergeFixture(unittest.TestCase):
+    """The faked GitHub, orchestrator, git and attention channel that the step 5 tests share."""
     KEY = "kennylhilljr/demo#1"
     BRANCH = "bot/1-add-retries-abc123"
     PR = "https://github.com/kennylhilljr/demo/pull/9"
@@ -6227,6 +6227,10 @@ class AutoMerge(unittest.TestCase):
         self.assertIn(why, self.posts[0][2])
         self.assertEqual(self.work()["status"], "needs-kenny")
         self.assertEqual(self.events, [f"[claude-dev-gh] needs-kenny: {self.KEY}"])
+
+
+class AutoMerge(AutoMergeFixture):
+    """Step 5: the gated merge and the one repair round. GitHub, the orchestrator and git are faked."""
 
     def test_clean_review_merges(self):
         self.run_pass()
@@ -6635,6 +6639,128 @@ class AutoMerge(unittest.TestCase):
         entry = json.loads(iwb.STATE.read_text())[self.KEY]
         self.assertFalse(iwb.needs_coding(entry))
         self.assertIsNone(iwb.needs_analysis(entry, [], {OWNER}, "x"))
+
+
+class StallAlerts(AutoMergeFixture):
+    """IWB-01: a PR that waits past its threshold, and a failed try nothing retried, raise one alert each."""
+
+    def entry(self):
+        return json.loads(iwb.STATE.read_text())[self.KEY]
+
+    def patch_entry(self, **fields):
+        data = json.loads(iwb.STATE.read_text())
+        data[self.KEY].update(fields)
+        iwb.STATE.write_text(json.dumps(data))
+
+    def stalls(self):
+        return [e for e in self.events if "stalled" in e]
+
+    def test_first_wait_records_wait_since_and_does_not_alert(self):
+        self.reviews = []
+        before = time.time()
+        self.run_pass()
+        self.assertGreaterEqual(self.entry()["wait_since"], before)
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.posts, [])
+
+    def test_wait_since_keeps_its_first_value(self):
+        self.reviews = []
+        self.patch_entry(wait_since=1234.0)
+        self.run_pass()
+        self.assertEqual(self.entry()["wait_since"], 1234.0)
+
+    def test_missing_review_alerts_once_after_two_hours(self):
+        self.reviews = []
+        self.patch_entry(wait_since=time.time() - 2 * 3600 - 60)
+        self.run_pass()
+        self.run_pass()
+        self.assertEqual(self.stalls(), [f"[claude-dev-gh] stalled: {self.KEY}"])
+        self.assertIn("stall", self.entry()["alerted_at"])
+        self.assertEqual((self.merges(), self.posts), ([], []))      # an alert only, no new step
+
+    def test_missing_review_under_two_hours_does_not_alert(self):
+        self.reviews = []
+        self.patch_entry(wait_since=time.time() - 3600)
+        self.run_pass()
+        self.assertEqual(self.events, [])
+
+    def test_running_checks_use_the_six_hour_threshold(self):
+        self.checks = [{"name": "build", "status": "in_progress", "conclusion": None}]
+        self.patch_entry(wait_since=time.time() - 3 * 3600)
+        self.run_pass()
+        self.assertEqual(self.events, [])
+        self.patch_entry(wait_since=time.time() - 6 * 3600 - 60)
+        self.run_pass()
+        self.run_pass()
+        self.assertEqual(len(self.stalls()), 1)
+
+    def test_the_end_of_a_wait_clears_the_record_so_a_later_wait_can_alert_again(self):
+        self.reviews = []
+        self.patch_entry(wait_since=time.time() - 3 * 3600)
+        self.run_pass()
+        self.assertEqual(len(self.stalls()), 1)
+        self.reviews = [review(HEAD)]
+        self.run_pass()                                              # reviewed: merges, the wait is over
+        e = self.entry()
+        self.assertNotIn("wait_since", e)
+        self.assertNotIn("alerted_at", e)
+
+    def test_state_without_the_new_fields_behaves_as_before(self):
+        self.run_pass()
+        self.assertEqual(self.work()["status"], "merged")
+        self.assertEqual(self.events, [])
+
+    def test_a_failing_alert_never_stops_the_pass(self):
+        def boom(r, d):
+            raise RuntimeError("channel down")
+        iwb.prbot.openclaw_attention = boom
+        self.reviews = []
+        self.patch_entry(wait_since=time.time() - 3 * 3600)
+        self.run_pass()
+        self.assertIn("alerted_at", self.entry())
+
+    def test_old_analysis_failure_alerts_once(self):
+        self.patch_entry(analysis_failed_at=time.time() - 4 * 3600, analysis={"decision": "plan", "at": 1})
+        iwb.alert_stalled_failures(json.loads(iwb.STATE.read_text()))
+        self.assertEqual(self.stalls(), [f"[claude-dev-gh] stalled: {self.KEY}"])
+
+    def test_alert_stalled_failures_is_guarded_by_alerted_at(self):
+        state = json.loads(iwb.STATE.read_text())
+        state[self.KEY]["analysis_failed_at"] = time.time() - 4 * 3600
+        state[self.KEY]["analysis"] = {"decision": "plan", "at": 1}
+        iwb.alert_stalled_failures(state)
+        iwb.alert_stalled_failures(state)
+        self.assertEqual(len(self.stalls()), 1)
+
+    def test_recent_failure_or_a_newer_analysis_does_not_alert(self):
+        state = json.loads(iwb.STATE.read_text())
+        e = state[self.KEY]
+        e["analysis_failed_at"] = time.time() - 3600
+        iwb.alert_stalled_failures(state)
+        e["analysis_failed_at"] = time.time() - 5 * 3600
+        e["analysis"] = {"decision": "plan", "at": time.time() - 3600}     # answered after the failure
+        iwb.alert_stalled_failures(state)
+        self.assertEqual(self.events, [])
+
+    def test_old_work_failure_alerts_only_before_a_pr_exists(self):
+        state = json.loads(iwb.STATE.read_text())
+        e = state[self.KEY]
+        e["work_failed_at"] = time.time() - 4 * 3600
+        iwb.alert_stalled_failures(state)                             # status pr-open: the PR wait rules apply
+        self.assertEqual(self.events, [])
+        e["work"]["status"] = "approved"
+        iwb.alert_stalled_failures(state)
+        self.assertEqual(len(self.stalls()), 1)
+
+    def test_blocked_and_closed_entries_and_dry_runs_are_left_alone(self):
+        state = json.loads(iwb.STATE.read_text())
+        e = state[self.KEY]
+        e["analysis_failed_at"] = time.time() - 9 * 3600
+        e["blocked"] = True
+        iwb.alert_stalled_failures(state)
+        e.pop("blocked")
+        iwb.alert_stalled_failures(state, only={"other/repo#1"})
+        self.assertEqual(self.events, [])
 
 
 class ReviewFindings(unittest.TestCase):
