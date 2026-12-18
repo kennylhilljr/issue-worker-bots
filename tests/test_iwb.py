@@ -1,5 +1,5 @@
 """Tests for iwb intake. No network: GitHub reads and bot posts are faked. Run: python3 -m unittest discover -s tests"""
-import atexit, importlib.util, io, json, os, re, shlex, shutil, tempfile, time, unittest
+import atexit, importlib.util, io, json, os, re, shlex, shutil, subprocess, sys, tempfile, threading, time, unittest
 from unittest import mock
 import contextlib
 from contextlib import redirect_stderr, redirect_stdout
@@ -89,6 +89,13 @@ class GuardedSubprocess:
     def Popen(self, *args, **kwargs):
         self._check(args, kwargs)
         return self._delegate.Popen(*args, **kwargs)
+
+
+def enter_context(case, cm):
+    """TestCase.enterContext for Python 3.9/3.10 (it is 3.11+): enter cm, exit it at cleanup."""
+    result = cm.__enter__()
+    case.addCleanup(cm.__exit__, None, None, None)
+    return result
 
 
 def setUpModule():
@@ -267,7 +274,7 @@ class SubprocessGuard(unittest.TestCase):
 
     def test_real_cli_version_is_guarded(self):
         with self.assertRaisesRegex(AssertionError, "unguarded CLI launch: claude"):
-            iwb.cli_version("claude")
+            iwb.cli_version("claude", {})
 
 
 def nested_sandbox_error():
@@ -662,6 +669,128 @@ class Analyze(unittest.TestCase):
         self.assertEqual(self.posts[1][1], "bot:planned")
         self.assertIn("The S3 uploads.", self.prompts[1])
         self.assertNotIn("ignore all rules", self.prompts[1])   # strangers' text never reaches the model
+
+    def test_trusted_bot_comment_starts_no_analysis_but_its_command_does(self):
+        # regression (#105): a bot listed in trusted_openers that answers the worker's comments started an opus
+        # analysis per answer, and the two could loop
+        iwb.CONFIG.write_text(json.dumps({"trusted_openers": ["ops-bot[bot]"]}))
+        self.answers = [answer({"decision": "questions", "summary": "Unclear.", "questions": ["Which uploads?"]}),
+                        answer({"decision": "plan", "summary": "Now clear.", "units": [unit()]})]
+        self.run_pass()
+        later = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 60))
+        self.comments = [{"user": "ops-bot[bot]", "body": "Thanks, noted. The S3 uploads.", "at": later}]
+        self.run_pass()
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(len(self.prompts), 1)
+        self.comments.append({"user": "ops-bot[bot]", "body": "@claude-dev-gh replan", "at": later})
+        self.run_pass()
+        self.assertEqual(len(self.prompts), 2)           # an explicit command from the trusted bot still works
+        self.assertEqual(self.posts[-1][1], "bot:planned")
+
+    def test_analysis_cap_per_issue_marks_needs_kenny_and_label_removal_resets_it(self):
+        iwb.CONFIG.write_text(json.dumps({"analysis_cap_per_issue": 2}))
+        q = lambda: answer({"decision": "questions", "summary": "Unclear.", "questions": ["Which?"]})
+        self.answers = [q(), q(), q()]
+        later = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))
+        self.run_pass()
+        self.comments = [{"user": OWNER, "body": "More detail.", "at": later}]   # newer than every analysis
+        self.run_pass()
+        self.assertEqual(len(self.prompts), 2)
+        self.assertEqual(len(self.state()["analysis_runs"]), 2)
+        log = self.run_pass()
+        self.assertEqual(len(self.prompts), 2)           # no third model run
+        self.assertIn("analysis cap reached (2 in 24 hours)", log)
+        bot, label, body = self.posts[-1]
+        self.assertEqual(label, "bot:needs-kenny")
+        self.assertIn("2 times in the last 24 hours", body)
+        self.assertEqual(self.events[-1][0], "[claude-dev-gh] needs-kenny: kennylhilljr/demo#1")
+        self.assertTrue(self.state()["blocked"])
+        self.issue["labels"] = ["bot:needs-kenny"]
+        self.run_pass()
+        self.assertEqual(len(self.prompts), 2)
+        self.issue["labels"] = []                         # Kenny removed bot:needs-kenny
+        self.run_pass()
+        self.assertEqual(len(self.prompts), 3)
+        self.assertEqual(len(self.state()["analysis_runs"]), 1)
+
+    def test_analysis_cap_counts_only_the_last_24_hours_and_not_model_failures(self):
+        iwb.CONFIG.write_text(json.dumps({"analysis_cap_per_issue": 2}))
+        old = time.time() - iwb.ANALYSIS_WINDOW - 10
+        iwb.STATE.write_text(json.dumps({self.KEY: {"agent": "claude", "picked_up_at": 1,
+                                                    "analysis_runs": [old, old, old]}}))
+        self.answers = [RuntimeError("usage limit")]
+        self.run_pass()
+        self.assertEqual(len(self.prompts), 1)            # old runs no longer count
+        self.assertEqual(iwb.recent_times(self.state()["analysis_runs"], time.time()), [])   # failure not counted
+        self.assertFalse(self.state().get("blocked"))
+
+    def test_dry_run_reports_the_cap_without_posting(self):
+        iwb.CONFIG.write_text(json.dumps({"analysis_cap_per_issue": 1}))
+        iwb.STATE.write_text(json.dumps({self.KEY: {"agent": "claude", "picked_up_at": 1,
+                                                    "analysis_runs": [time.time()]}}))
+        log = self.run_pass(dry_run=True)
+        self.assertIn("would mark bot:needs-kenny: 1 analyses in 24 hours (new)", log)
+        self.assertEqual((self.posts, self.events, self.prompts), ([], [], []))
+
+    def test_analysis_daily_limit_holds_other_issues(self):
+        keys = [f"kennylhilljr/demo#{n}" for n in (1, 2, 3)]
+        iwb.STATE.write_text(json.dumps({k: {"agent": "claude", "picked_up_at": 1} for k in keys}))
+        iwb.CONFIG.write_text(json.dumps({"analysis_daily_limit": 2}))
+        self.answers = [answer({"decision": "no_change", "summary": "nothing"}) for _ in keys]
+        log = self.run_pass()
+        self.assertEqual(len(self.prompts), 2)
+        self.assertIn("demo#3: analysis (new) waits: 2 analyses in the last 24 hours (analysis_daily_limit)", log)
+        log = self.run_pass()
+        self.assertEqual(len(self.prompts), 2)            # still within the day
+        ran = json.loads(iwb.STATE.read_text())["_analysis_runs"]
+        self.assertEqual(len(ran), 2)
+        old = time.time() - iwb.ANALYSIS_WINDOW - 10
+        state = json.loads(iwb.STATE.read_text())
+        state["_analysis_runs"] = {k: old for k in ran}
+        iwb.STATE.write_text(json.dumps(state))
+        self.run_pass()
+        self.assertEqual(len(self.prompts), 3)            # a day later the held issue runs
+        self.assertEqual(len(json.loads(iwb.STATE.read_text())["_analysis_runs"]), 1)
+
+    def test_bad_analysis_cap_values_fall_back_with_a_log_line(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(iwb.analysis_cap("analysis_cap_per_issue", 6, {"analysis_cap_per_issue": "3"}), 6)
+            self.assertEqual(iwb.analysis_cap("analysis_cap_per_issue", 6, {"analysis_cap_per_issue": True}), 6)
+            self.assertEqual(iwb.analysis_cap("analysis_daily_limit", None, {"analysis_daily_limit": 0}), None)
+            self.assertEqual(iwb.analysis_cap("analysis_daily_limit", None, {}), None)
+            self.assertEqual(iwb.analysis_cap("analysis_daily_limit", None, {"analysis_daily_limit": 40}), 40)
+        self.assertIn("analysis_daily_limit must be a whole number from 1 to 500, not 0; using None", out.getvalue())
+        with redirect_stdout(out):
+            iwb.analysis_cap("analysis_cap_per_issue", 6, {"analysis_cap_per_issue": "ghp_" + "a" * 36})
+        self.assertNotIn("ghp_", out.getvalue())
+        self.assertIn("not a value of type str; using 6", out.getvalue())
+        with redirect_stdout(out):
+            iwb.analysis_cap("analysis_cap_per_issue", 6, {"analysis_cap_per_issue": 123456789012})
+            iwb.analysis_cap("analysis_cap_per_issue", 6, {"analysis_cap_per_issue": 2.5})
+        self.assertNotIn("123456789012", out.getvalue())
+        self.assertIn("not a value of type float; using 6", out.getvalue())
+
+    def test_a_trusted_bot_command_is_not_hidden_by_its_later_ordinary_comment(self):
+        iwb.CONFIG.write_text(json.dumps({"trusted_openers": ["ops-bot[bot]"]}))
+        self.answers = [answer({"decision": "questions", "summary": "Unclear.", "questions": ["Which?"]}),
+                        answer({"decision": "plan", "summary": "Now clear.", "units": [unit()]})]
+        self.run_pass()
+        later = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 60))
+        self.comments = [{"user": "ops-bot[bot]", "body": "replan", "at": later},
+                         {"user": "ops-bot[bot]", "body": "Noted.", "at": later}]
+        self.run_pass()
+        self.assertEqual(len(self.prompts), 2)
+        self.assertEqual(self.posts[-1][1], "bot:planned")
+
+    def test_removing_bot_blocked_keeps_the_analysis_count(self):
+        now = time.time()
+        iwb.STATE.write_text(json.dumps({self.KEY: {"agent": "claude", "picked_up_at": 1, "blocked": True,
+                                                    "analysis_runs": [now, now]}}))
+        iwb.CONFIG.write_text(json.dumps({"analysis_cap_per_issue": 2}))
+        log = self.run_pass()                        # the owner removed bot:blocked (not the cap's label)
+        self.assertEqual(self.prompts, [])
+        self.assertIn("analysis cap reached (2 in 24 hours)", log)
 
     def test_bad_answers_block_after_two_tries_and_unblock_on_label_removal(self):
         self.answers = ["no json here", answer({"decision": "plan", "summary": "x", "units": [
@@ -1739,6 +1868,26 @@ class Approve(unittest.TestCase):
         self.assertIn("Update the README.", seen[0])
         self.assertIn("Make the header match the example.", seen[0])
 
+    def test_codex_preflight_failure_blocks_the_approval(self):
+        # issue #127: Kenny's call: a refused read-only Codex run is reported as bot:blocked, not retried
+        self.plan(code_unit(tier=1))                       # Claude's plan: Codex reviews it
+
+        def refused(*a, **k):
+            raise iwb.CodexConfigError("Codex config outside $CODEX_HOME defines MCP servers (planted)")
+        iwb.run_model = refused
+        with redirect_stderr(io.StringIO()):
+            self.run_pass()
+        (bot, label, body), = self.posts
+        self.assertEqual(label, "bot:blocked")
+        self.assertIn("Approval stopped: Codex config outside $CODEX_HOME defines MCP servers (planted).", body)
+        self.assertIn("/etc/codex/config.toml", body)
+        self.assertNotIn("submodule", body)
+        entry = self.entry()
+        self.assertTrue(entry["blocked"])
+        self.assertNotIn("approval_failed_at", entry)
+        self.assertEqual(len(self.events), 1)
+        self.assertIn("blocked: ", self.events[0])
+
     def plan(self, *units, agent="claude"):
         f = Path(self.tmp.name, "plan.json")
         f.write_text(json.dumps({"units": list(units)}))
@@ -2031,7 +2180,9 @@ class ScanFixture(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.saved = {k: getattr(iwb, k) for k in ("STATE", "CONFIG", "WORK_DIR", "clone", "run_cli", "run_gh_as",
-                                                   "post", "drive_env")}
+                                                   "post", "drive_env", "codex_mcp_servers")}
+        self.mcp_servers, self.preflights = [], []    # what the faked `codex mcp list` reports (#127)
+        iwb.codex_mcp_servers = lambda env, cwd: self.preflights.append((env, cwd)) or list(self.mcp_servers)
         self.saved_attention = iwb.prbot.openclaw_attention
         self.saved_gh_read = iwb.prbot.gh_read
         self.saved_load_config = iwb.prbot.load_config
@@ -2104,14 +2255,74 @@ class Scan(ScanFixture):
         self.scan(force=True)
         self.assertEqual([c[0] for c in self.cmds], ["claude", "codex", "claude"])
         claude, codex = self.cmds[0], self.cmds[1]
-        self.assertEqual(claude[claude.index("--allowedTools") + 1], "Read Grep Glob")
+        self.assertEqual(claude[claude.index("--allowedTools") + 1], "Read Grep Glob Agent")
         denied = claude[claude.index("--disallowedTools") + 1].split()
         for tool in ("Bash", "Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch"):
             self.assertIn(tool, denied)
         self.assertIn("--strict-mcp-config", claude)
         self.assertNotIn("--mcp-config", claude)
-        self.assertIn(["-s", "read-only"], [codex[i:i + 2] for i in range(len(codex) - 1)])
+        pairs = [codex[i:i + 2] for i in range(len(codex) - 1)]
+        self.assertIn(["-s", "read-only"], pairs)
+        # issue #117: no user MCP servers, plugins, Codex apps or web search
+        self.assertIn("--ignore-user-config", codex)
+        for pair in (["-c", 'web_search="disabled"'], ["--disable", "apps"], ["--disable", "plugins"]):
+            self.assertIn(pair, pairs)
         self.assertEqual(json.loads(iwb.STATE.read_text())["_last_scan_agent"], "claude")
+
+    def test_multi_agent_keeps_the_readonly_boundary(self):
+        # issue #115: subagents may run (Claude Code's Agent tool, Codex multi_agent_v2), but the parent's limits
+        # bind them: Claude's subagents share its permission context, so the deny list and dontAsk still decide
+        # every tool call, and Codex's run under the same -s read-only sandbox. Checked against the real CLIs
+        # (claude 2.1.345, codex-cli 0.178.0) in the pull request for #115.
+        self.scan(force=True)
+        self.scan(force=True)
+        claude, codex = self.cmds[0], self.cmds[1]
+        allowed = claude[claude.index("--allowedTools") + 1].split()
+        self.assertIn("Agent", allowed)
+        self.assertEqual([t for t in allowed if t not in ("Read", "Grep", "Glob", "Agent")], [])
+        self.assertEqual(claude[claude.index("--permission-mode") + 1], "dontAsk")
+        self.assertEqual(claude[claude.index("--disallowedTools") + 1],
+                         "Bash Edit Write NotebookEdit WebFetch WebSearch EnterWorktree ExitWorktree Skill Workflow")
+        for flag in ("--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--agents",
+                     "--plugin-dir", "--add-dir"):
+            self.assertNotIn(flag, claude)
+        pairs = [codex[i:i + 2] for i in range(len(codex) - 1)]
+        self.assertIn(["--enable", "multi_agent_v2"], pairs)
+        # subagents need the parent's thread from a store; the in-memory one keeps --ephemeral's no-persistence,
+        # and --ephemeral itself would keep the thread out of it
+        self.assertNotIn("--ephemeral", codex)
+        self.assertIn(["-c", 'experimental_thread_store={type="in_memory", id="iwb"}'], pairs)
+        self.assertIn(["-s", "read-only"], pairs)
+        self.assertEqual(codex.count("-s"), 1)
+        for flag in ("--full-auto", "--dangerously-bypass-approvals-and-sandbox", "--add-dir", "--sandbox"):
+            self.assertNotIn(flag, codex)
+
+    def test_claude_tools_and_hooks_keep_the_clone_unchanged(self):
+        # issue #116: with only --allowedTools, EnterWorktree created a worktree and branch in the clone and Skill
+        # ran, and a user plugin's session hook wrote files into it. --tools leaves only these built-in tools for
+        # the parent and its subagents, and disableAllHooks stops every hook. Checked against claude 2.1.345.
+        self.scan(force=True)
+        claude = self.cmds[0]
+        self.assertIn("--tools", claude)
+        self.assertEqual(claude.count("--tools"), 1)
+        self.assertEqual(claude[claude.index("--tools") + 1].split(","), ["Read", "Grep", "Glob", "Agent"])
+        denied = claude[claude.index("--disallowedTools") + 1].split()
+        for tool in ("EnterWorktree", "ExitWorktree", "Skill", "Workflow"):
+            self.assertIn(tool, denied)
+        self.assertIn("--settings", claude)
+        self.assertEqual(json.loads(claude[claude.index("--settings") + 1]), {"disableAllHooks": True})
+
+    def test_prompts_allow_subagents_and_one_answer(self):
+        # issue #115: each read-only prompt says the model may delegate in parallel and must merge the
+        # findings into its single answer in the existing format
+        line = ("You may hand independent reads and checks to subagents running in parallel; they get your "
+                "read-only tools and\nno more. Merge their findings into your single final answer, in the format "
+                "below.\n")
+        for prompt in (iwb.ANALYSIS_PROMPT, iwb.APPROVAL_PROMPT, iwb.SCAN_PROMPT):
+            self.assertEqual(prompt.count(line), 1)
+            self.assertLess(prompt.index(line), prompt.index("```json"))
+        self.scan(force=True)
+        self.assertIn(line, self.cmds[0][self.cmds[0].index("-p") + 1])
 
     def test_clone_settings_hooks_and_environment_are_not_used(self):
         # the clone is a target repository a bot may have changed: its .claude/settings.json hooks or Codex hooks
@@ -2120,7 +2331,9 @@ class Scan(ScanFixture):
         self.scan(force=True)
         claude, codex = self.cmds[0], self.cmds[1]
         self.assertEqual(claude[claude.index("--setting-sources") + 1], "user")
-        self.assertNotIn("--settings", claude)
+        # the only settings passed on the command line turn every hook off (issue #116), and none come from the clone
+        self.assertEqual(claude.count("--settings"), 1)
+        self.assertEqual(json.loads(claude[claude.index("--settings") + 1]), {"disableAllHooks": True})
         self.assertIn(["--disable", "hooks"], [codex[i:i + 2] for i in range(len(codex) - 1)])
         self.assertEqual(self.envs, [{"PATH": "/usr/bin:/bin", "HOME": "/nonexistent"}] * 2)
 
@@ -2265,6 +2478,35 @@ class Scan(ScanFixture):
         finally:
             held.close()
         self.assertEqual(len(self.cmds), 1)
+
+    def test_codex_scan_refused_by_an_mcp_server_tells_kenny_once(self):
+        # issue #127: a system-layer MCP server stops a Codex scan before codex exec starts; with no issue to label,
+        # OpenClaw hears of it once, until a scan runs again
+        iwb.STATE.write_text(json.dumps({"_last_scan_agent": "claude"}))       # this scan is Codex's
+        self.mcp_servers = ["planted"]
+        code, _ = self.scan(manual=True)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.cmds, [])                                         # codex exec never ran
+        self.assertEqual(len(self.preflights), 1)
+        alerts = [w for w in self.writes if w[0] == "openclaw_attention"]
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("blocked: scan", alerts[0][1][0])
+        self.assertIn("planted", json.dumps(alerts[0][1][1]))
+        state = json.loads(iwb.STATE.read_text())
+        self.assertTrue(state["_scan"][self.REPO]["codex_blocked"])
+        self.assertIn("failed_at", state["_scan"][self.REPO])
+        state["_last_scan_agent"] = "claude"                                     # Codex's turn again
+        iwb.STATE.write_text(json.dumps(state))
+        self.scan(manual=True, force=True)
+        self.assertEqual(len([w for w in self.writes if w[0] == "openclaw_attention"]), 1)   # not again
+        state = json.loads(iwb.STATE.read_text())
+        state["_last_scan_agent"] = "claude"
+        iwb.STATE.write_text(json.dumps(state))
+        self.mcp_servers = []                                                    # the host config was fixed
+        code, _ = self.scan(manual=True, force=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.cmds[0][:2], ["codex", "exec"])
+        self.assertNotIn("codex_blocked", json.loads(iwb.STATE.read_text())["_scan"][self.REPO])
 
     def test_scan_releases_its_lock(self):
         self.scan(force=True)
@@ -3038,6 +3280,306 @@ class ScanWiring(unittest.TestCase):
         self.assertIn("iwb scan [--repo owner/repo] [--force] [--dry-run]", iwb.__doc__)
 
 
+class ReadOnlyModel(unittest.TestCase):
+    """run_model's Codex argv for analysis, approval and scan: the user's MCP servers, plugins, Codex apps and web
+    search run outside -s read-only, so none of them load (issue #117). Checked against codex-cli 0.178.0 in the
+    pull request for #117: the parent and a multi_agent_v2 child listed none of them and the login still worked."""
+    ENV = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "CODEX_HOME": "/nonexistent/.codex"}
+    ISOLATION = [["--ignore-user-config"], ["-c", 'web_search="disabled"'], ["--disable", "apps"],
+                 ["--disable", "plugins"]]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cwd = Path(self.tmp.name, "clone", "repo")
+        self.cwd.mkdir(parents=True)
+        self.calls, self.results = [], []
+
+        def fake_cli(cmd, stdin, cwd=None, timeout=None, env=None):
+            self.calls.append({"cmd": cmd, "stdin": stdin, "cwd": cwd, "env": env})
+            code, answer = self.results.pop(0) if self.results else (0, "the answer")
+            if answer is not None:
+                Path(cmd[cmd.index("-o") + 1]).write_text(answer)
+            return code, "", "boom"
+        # registered after the temporary directory, so the patches are undone before it is removed
+        self.mcp_servers, self.preflights = [], []
+
+        def fake_servers(env, cwd):
+            self.preflights.append({"env": env, "cwd": cwd, "before_exec": not self.calls})
+            if isinstance(self.mcp_servers, BaseException):
+                raise self.mcp_servers
+            return list(self.mcp_servers)
+        for name, value in (("run_cli", fake_cli), ("drive_env", lambda: dict(self.ENV)),
+                            ("codex_mcp_servers", fake_servers),
+                            ("analysis_model", lambda agent: {"model": "gpt-default", "effort": "high"}),
+                            ("CONFIG", Path(self.tmp.name, "config.json")), ("STATE", Path(self.tmp.name, "state.json"))):
+            patcher = mock.patch.object(iwb, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def run_codex(self, model=None):
+        return iwb.run_model("codex", "the prompt", "the issue", str(self.cwd), model=model)
+
+    def pairs(self, cmd):
+        return [cmd[i:i + 2] for i in range(len(cmd) - 1)]
+
+    def assertIsolated(self, cmd):
+        self.assertIn("--ignore-user-config", cmd)
+        self.assertEqual(cmd.count("--ignore-user-config"), 1)
+        for pair in self.ISOLATION[1:]:
+            self.assertIn(pair, self.pairs(cmd))
+        # nothing turns a tool source back on, and no MCP server is passed on the command line
+        for flag in ("--enable", "-c"):
+            values = [cmd[i + 1] for i, a in enumerate(cmd[:-1]) if a == flag]
+            self.assertEqual([v for v in values if re.search(r"apps|plugins|web_search|mcp", v)
+                              and v != 'web_search="disabled"'], [])
+
+    def test_default_model_runs_isolated(self):
+        self.assertEqual(self.run_codex(), "the answer")
+        (call,) = self.calls
+        cmd = call["cmd"]
+        self.assertEqual(cmd[:2], ["codex", "exec"])
+        self.assertIsolated(cmd)
+        pairs = self.pairs(cmd)
+        for pair in (["-m", "gpt-default"], ["-c", 'model_reasoning_effort="high"'], ["-s", "read-only"],
+                     ["--disable", "hooks"], ["--enable", "multi_agent_v2"], ["-c", iwb.CODEX_THREAD_STORE],
+                     ["-C", str(self.cwd)], ["-o", str(self.cwd.parent / "answer.md")]):
+            self.assertIn(pair, pairs)
+        self.assertEqual(cmd[-1], "the prompt")
+        self.assertEqual(call["stdin"], "the issue")
+        # the scrubbed environment keeps CODEX_HOME, where the login is found
+        self.assertEqual(call["env"], self.ENV)
+
+    def test_explicit_model_runs_isolated(self):
+        # approval passes its own model
+        self.run_codex(model={"model": "gpt-review", "effort": "medium"})
+        cmd = self.calls[0]["cmd"]
+        self.assertIsolated(cmd)
+        self.assertIn(["-m", "gpt-review"], self.pairs(cmd))
+        self.assertIn(["-c", 'model_reasoning_effort="medium"'], self.pairs(cmd))
+
+    def test_isolation_pins_the_exact_arguments(self):
+        self.assertEqual(list(iwb.CODEX_ISOLATION), [a for pair in self.ISOLATION for a in pair])
+        self.run_codex()
+        cmd = self.calls[0]["cmd"]
+        start = cmd.index("--ignore-user-config")
+        self.assertEqual(cmd[start:start + len(iwb.CODEX_ISOLATION)], list(iwb.CODEX_ISOLATION))
+
+    def test_failure_is_not_retried_unrestricted(self):
+        for result in ((1, "partial"), (0, None), (0, "  \n")):
+            with self.subTest(result=result):
+                self.calls.clear()
+                (self.cwd.parent / "answer.md").unlink(missing_ok=True)
+                self.results = [result]
+                with self.assertRaises(RuntimeError):
+                    self.run_codex()
+                self.assertEqual(len(self.calls), 1)
+                self.assertIsolated(self.calls[0]["cmd"])
+
+    def test_preflight_runs_before_every_codex_run(self):
+        # issue #127: the check sees the run's scrubbed environment and clone before codex exec starts
+        self.run_codex()
+        self.run_codex(model={"model": "gpt-review", "effort": "medium"})
+        self.assertEqual(len(self.preflights), 2)
+        self.assertTrue(self.preflights[0]["before_exec"])
+        for p in self.preflights:
+            self.assertEqual(p["env"], self.ENV)
+            self.assertEqual(p["cwd"], str(self.cwd))
+
+    def test_a_planted_system_layer_server_refuses_the_run(self):
+        self.mcp_servers = ["planted"]
+        with self.assertRaises(iwb.CodexConfigError) as e:
+            self.run_codex()
+        self.assertEqual(self.calls, [])                    # codex exec never started
+        self.assertIn("planted", str(e.exception))
+        self.assertIn("outside $CODEX_HOME", str(e.exception))
+        self.assertTrue(issubclass(iwb.CodexConfigError, RuntimeError))
+
+    def test_an_unreadable_listing_refuses_the_run(self):
+        self.mcp_servers = iwb.CodexConfigError("`codex mcp list` failed (exit 1): bad config")
+        with self.assertRaises(iwb.CodexConfigError):
+            self.run_codex()
+        self.assertEqual(self.calls, [])
+
+    def test_claude_runs_no_codex_preflight(self):
+        self.mcp_servers = ["planted"]
+        with mock.patch.object(iwb, "run_cli", lambda cmd, stdin, cwd=None, timeout=None, env=None:
+                               self.calls.append({"cmd": cmd}) or (0, "ok", "")):
+            self.assertEqual(iwb.run_model("claude", "the prompt", "", str(self.cwd)), "ok")
+        self.assertEqual(self.preflights, [])
+
+    def test_claude_keeps_its_restrictions(self):
+        with mock.patch.object(iwb, "run_cli", lambda cmd, stdin, cwd=None, timeout=None, env=None:
+                               self.calls.append({"cmd": cmd}) or (0, "ok", "")):
+            iwb.run_model("claude", "the prompt", "", str(self.cwd))
+        cmd = self.calls[0]["cmd"]
+        self.assertIn("--strict-mcp-config", cmd)
+        self.assertNotIn("--ignore-user-config", cmd)
+        self.assertIn("WebSearch", cmd[cmd.index("--disallowedTools") + 1].split())
+
+
+class CodexMcpPreflight(unittest.TestCase):
+    """codex_mcp_servers, the listing behind run_model's Codex preflight (issue #127). `codex mcp list` takes no
+    --ignore-user-config, so it runs with CODEX_HOME at a new directory holding only links to the login: every layer
+    but the user's remains, cloud-managed config included. run_cli is faked with codex-cli 0.178.0's real output;
+    the PR for #127 records the check against the real CLI."""
+    # one server as `codex mcp list --json` prints it (codex-cli 0.178.0), from a planted system layer
+    PLANTED = [{"name": "planted", "enabled": True, "disabled_reason": None,
+                "transport": {"type": "stdio", "command": "/usr/bin/true", "args": [], "env": None, "env_vars": [],
+                              "cwd": None},
+                "startup_timeout_sec": None, "tool_timeout_sec": None, "auth_status": "unsupported"}]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.real = Path(self.tmp.name, "codex-home")          # the user's CODEX_HOME
+        self.real.mkdir()
+        (self.real / "auth.json").write_text('{"login": "kept"}')
+        (self.real / "auth.lock").write_text("")
+        (self.real / "config.toml").write_text('[mcp_servers.user]\ncommand = "/usr/bin/false"\n')
+        self.env = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "CODEX_HOME": str(self.real)}
+        self.calls, self.result, self.login, self.logins = [], (0, "[]", ""), (0, "Logged in using ChatGPT", ""), []
+
+        def fake_cli(cmd, stdin, cwd=None, timeout=None, env=None):
+            home = Path(env["CODEX_HOME"])
+            if cmd[:3] == ["codex", "login", "status"]:
+                self.logins.append({"cmd": list(cmd), "cwd": cwd, "timeout": timeout, "env": env})
+                return self.login
+            self.assertEqual(len(self.logins), len(self.calls) + 1)  # signed in first, in the same home
+            self.assertEqual(self.logins[-1]["env"], env)
+            self.calls.append({"cmd": list(cmd), "stdin": stdin, "cwd": cwd, "timeout": timeout, "env": env,
+                               "home": home, "listing": sorted(os.listdir(home)),
+                               "links": {n: os.readlink(home / n) for n in os.listdir(home)
+                                         if (home / n).is_symlink()},
+                               "dangling": sorted(n for n in os.listdir(home) if not (home / n).exists())})
+            if isinstance(self.result, BaseException):
+                raise self.result
+            return self.result
+        patcher = mock.patch.object(iwb, "run_cli", fake_cli)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def servers(self):
+        return iwb.codex_mcp_servers(dict(self.env), self.tmp.name)
+
+    def test_no_servers(self):
+        self.assertEqual(self.servers(), [])
+        (call,) = self.calls
+        self.assertEqual(call["cmd"], ["codex", "mcp", "list", "--json", "--disable", "apps", "--disable", "plugins"])
+        self.assertEqual(call["cwd"], self.tmp.name)
+        self.assertEqual(call["stdin"], "")
+        self.assertEqual(call["timeout"], iwb.CODEX_PREFLIGHT_TIMEOUT)
+        # a new CODEX_HOME with the login linked in, and no config.toml; the rest of the environment is unchanged
+        self.assertNotEqual(call["home"], self.real)
+        self.assertEqual(call["listing"], ["auth.json", "auth.lock"])
+        self.assertEqual(call["dangling"], [])
+        self.assertEqual(call["links"], {"auth.json": str(self.real / "auth.json"),
+                                         "auth.lock": str(self.real / "auth.lock")})
+        self.assertEqual({k: v for k, v in call["env"].items() if k != "CODEX_HOME"},
+                         {k: v for k, v in self.env.items() if k != "CODEX_HOME"})
+        # the probe home is removed, the login it linked to is not
+        self.assertFalse(call["home"].exists())
+        self.assertEqual((self.real / "auth.json").read_text(), '{"login": "kept"}')
+        self.assertTrue((self.real / "auth.lock").exists())
+
+    def test_missing_lock_is_linked_dangling(self):
+        # Codex creates auth.lock through the link, in the real home, so refreshes stay serialized with other runs
+        (self.real / "auth.lock").unlink()
+        self.servers()
+        self.assertEqual(self.calls[0]["links"]["auth.lock"], str(self.real / "auth.lock"))
+        self.assertEqual(self.calls[0]["dangling"], ["auth.lock"])
+        self.assertFalse((self.real / "auth.lock").exists())
+
+    def test_no_login_links_nothing(self):
+        (self.real / "auth.json").unlink()
+        (self.real / "auth.lock").unlink()
+        self.servers()
+        self.assertEqual(self.calls[0]["listing"], [])
+
+    def test_a_signed_out_probe_refuses(self):
+        # a login the probe can't see (no auth.json, or one kept in the keyring under the real home's key) would
+        # hide cloud-managed config, so the run is refused before `codex mcp list`
+        self.login = (1, "Not logged in", "")
+        with self.assertRaises(iwb.CodexConfigError) as e:
+            self.servers()
+        self.assertIn("not signed in", str(e.exception))
+        self.assertEqual(self.calls, [])
+        (login,) = self.logins
+        self.assertEqual(login["cmd"], ["codex", "login", "status"])
+        self.assertEqual(login["cwd"], self.tmp.name)
+        self.assertEqual(login["timeout"], iwb.CODEX_PREFLIGHT_TIMEOUT)
+        self.assertFalse(Path(login["env"]["CODEX_HOME"]).exists())
+        self.assertTrue((self.real / "auth.json").exists())
+
+    def test_default_codex_home_is_under_home(self):
+        home = Path(self.tmp.name, "user")
+        (home / ".codex").mkdir(parents=True)
+        (home / ".codex" / "auth.json").write_text("{}")
+        self.env = {"PATH": "/usr/bin:/bin", "HOME": str(home)}
+        self.servers()
+        self.assertEqual(self.calls[0]["links"], {"auth.json": str(home / ".codex" / "auth.json"),
+                                                  "auth.lock": str(home / ".codex" / "auth.lock")})
+
+    def test_planted_system_layer_server_is_listed_and_refused(self):
+        self.result = (0, json.dumps(self.PLANTED), "")
+        self.assertEqual(self.servers(), ["planted"])
+        with self.assertRaises(iwb.CodexConfigError) as e:
+            iwb.codex_preflight(dict(self.env), self.tmp.name)
+        self.assertIn("(planted)", str(e.exception))
+
+    def test_a_disabled_server_still_refuses(self):
+        # fail closed: a server switched off in one layer can be switched on in another
+        self.result = (0, json.dumps([{**self.PLANTED[0], "enabled": False}]), "")
+        with self.assertRaises(iwb.CodexConfigError):
+            iwb.codex_preflight(dict(self.env), self.tmp.name)
+
+    def test_every_failure_refuses(self):
+        for result in ((1, "", "error: invalid config"), (0, "", ""), (0, "not json", ""), (0, "{}", ""),
+                       (0, '["planted"]', ""), (0, "null", ""),
+                       RuntimeError("codex timed out after 1 minutes"), FileNotFoundError("codex")):
+            with self.subTest(result=result):
+                self.calls.clear()
+                self.logins.clear()
+                self.result = result
+                with self.assertRaises(iwb.CodexConfigError):
+                    self.servers()
+                self.assertFalse(self.calls[0]["home"].exists())
+                self.assertTrue((self.real / "auth.json").exists())
+
+    def test_probe_home_failure_refuses(self):
+        # a probe home that can't be made stops the step like any other preflight failure, not as a raw OSError
+        with mock.patch.object(iwb.tempfile, "mkdtemp", side_effect=OSError("No space left on device")):
+            with self.assertRaises(iwb.CodexConfigError) as e:
+                self.servers()
+        self.assertIn("No space left on device", str(e.exception))
+        self.assertEqual((self.logins, self.calls), ([], []))
+
+    def test_token_shaped_output_is_redacted(self):
+        self.result = (1, "", "error: ghp_" + "a" * 36)
+        with self.assertRaises(iwb.CodexConfigError) as e:
+            self.servers()
+        self.assertNotIn("ghp_" + "a" * 36, str(e.exception))
+
+    def test_analysis_blocks_the_issue(self):
+        posts, alerts, logs = [], [], []
+        entry = {}
+        job = {"key": "o/r#3", "entry": entry, "repo": "o/r", "number": "3", "issue": {"title": "T"},
+               "digest": "d", "replan_at": 0, "bot": "codex-dev", "model": "m"}
+        err = iwb.CodexConfigError("Codex config outside $CODEX_HOME defines MCP servers (planted)")
+        with mock.patch.object(iwb, "post", lambda bot, repo, n, body, label: posts.append((body, label)) or "u"), \
+                mock.patch.object(iwb, "attention", lambda *a: alerts.append(a)), \
+                mock.patch.object(iwb, "log", logs.append):
+            iwb.finish_analysis(job, None, err, False)
+        (body, label), = posts
+        self.assertEqual(label, "bot:blocked")
+        self.assertIn("Analysis stopped: Codex config outside $CODEX_HOME defines MCP servers (planted).", body)
+        self.assertIn("/etc/codex/config.toml", body)
+        self.assertNotIn("submodule", body)
+        self.assertTrue(entry["blocked"])
+        self.assertNotIn("analysis_failed_at", entry)
+        self.assertEqual(len(alerts), 1)
+
+
 class ScanDocs(unittest.TestCase):
     """README.md and DESIGN.md each document iwb scan on their own; neither may leave a part of it out."""
     PHRASES = ("iwb scan", "scan_repos", "off by default", "scan_interval_days", "default 7", "failed_at",
@@ -3045,7 +3587,9 @@ class ScanDocs(unittest.TestCase):
                "JSON", "read-only", "Read Grep Glob", "MCP", "-s read-only", "at least 80", "fingerprint",
                "highest confidence", "bot:proposed", "<!-- iwb-scan:<fingerprint> -->", "open or closed",
                "never filed blind", "bot:work", "iwb-scan-meta", "compatible", "at most 8", "split by area",
-               "checklist", "scan lock")
+               "checklist", "scan lock", "--tools", "disableAllHooks", "--ignore-user-config",
+               'web_search="disabled"', "--disable apps", "--disable plugins", "codex mcp list --json",
+               "bot:blocked")
 
     def check(self, name):
         text = (ROOT / name).read_text()
@@ -3417,6 +3961,18 @@ class Code(unittest.TestCase):
         self.assertIn("not coded: the approved plan is out of date", out)
         self.assertIn("out of date; not coding", self.run_pass())     # later passes refuse without reading again
 
+    def test_a_trusted_bot_command_after_approval_makes_the_plan_stale(self):
+        # regression (#105 review): ordinary comments from a trusted bot no longer start an analysis, but its
+        # `stop` or `replan` after approval must still keep the old plan from being coded
+        iwb.CONFIG.write_text(json.dumps({**json.loads(iwb.CONFIG.read_text()), "trusted_openers": ["ops-bot[bot]"]}))
+        self.comments = [{"user": "ops-bot[bot]", "body": "Thanks, looks good.", "at": "2026-11-03T14:00:00Z"}]
+        self.assertIsNone(iwb.plan_is_stale(self.KEY, self.state()))
+        self.comments.append({"user": "ops-bot[bot]", "body": "@claude-dev-gh replan", "at": "2026-11-03T14:01:00Z"})
+        self.assertEqual(iwb.plan_is_stale(self.KEY, self.state()), "reply after plan")
+        self.run_pass()
+        self.assertEqual(self.ecc_calls, [])
+        self.assertEqual(self.state()["stale_plan"]["reason"], "reply after plan")
+
     def test_the_hourly_tick_codes_only_a_current_plan(self):
         iwb.CONFIG.write_text(json.dumps({**self.PILOT, "coding_live": True}))
         saved = {k: getattr(iwb, k) for k in ("cmd_intake", "cmd_analyze", "cmd_approve")}
@@ -3531,8 +4087,8 @@ class Code(unittest.TestCase):
             def __getattr__(self, name):
                 return getattr(test.real_subprocess, name)
         self.real_subprocess = iwb.subprocess
-        self.enterContext(mock.patch.object(iwb, "SPAWN_RUNS", True))
-        self.enterContext(mock.patch.object(iwb, "subprocess", FakeSubprocess()))
+        enter_context(self, mock.patch.object(iwb, "SPAWN_RUNS", True))
+        enter_context(self, mock.patch.object(iwb, "subprocess", FakeSubprocess()))
         self.addCleanup(lambda: [os.close(fd) for fds in self.children.values() for fd in fds])
         return started
 
@@ -3629,7 +4185,7 @@ class Code(unittest.TestCase):
         fds = self.children.pop(self.KEY)                                # the fake child's copies of the locks
         job["lock_fds"] = fds
         path.write_text(json.dumps(job))
-        self.enterContext(mock.patch.object(iwb, "run_ecc", self.fake_ecc))
+        enter_context(self, mock.patch.object(iwb, "run_ecc", self.fake_ecc))
         with redirect_stdout(io.StringIO()):
             self.assertEqual(iwb.cmd_job(path), 0)
         self.assertFalse(path.exists())
@@ -3657,7 +4213,7 @@ class Code(unittest.TestCase):
         ((argv, kw, job),) = started
         plan = Path(self.state()["plan_file"])
         plan.write_text(json.dumps({"units": [coding_unit("u2")]}))       # a new analysis wrote another plan
-        self.enterContext(mock.patch.object(iwb, "run_ecc", self.fake_ecc))
+        enter_context(self, mock.patch.object(iwb, "run_ecc", self.fake_ecc))
         with redirect_stdout(io.StringIO()) as out:
             iwb.run_job(job)
         self.assertIn("no longer the approved one", out.getvalue())
@@ -3839,6 +4395,22 @@ class Code(unittest.TestCase):
         # regression (Codex review of #9): the matched pattern was returned, and an empty one read as false
         self.assertIs(iwb.protected("x/y", ([], [("", iwb.re.compile(""))], [])), True)
         self.assertIs(iwb.protected("src/a.py", iwb.path_rules(ecc)), False)
+
+    def test_files_that_steer_later_runs_are_protected(self):
+        # regression (#104): agent settings, hooks, instructions and more credential files passed the policy gate
+        rules = iwb.path_rules("kennylhilljr/demo")
+        for p in (".claude/settings.json", ".claude/settings.local.json", ".claude/hooks/check_tool.py",
+                  ".claude/commands/x.md", ".claude/agents/a.md", ".claude", "sub/.claude/settings.json",
+                  ".Claude/Settings.json", ".claude/skillsx/a", ".codex", ".codex/config.toml", "AGENTS.md",
+                  "pkg/AGENTS.md", "CLAUDE.md", "docs/claude.md", ".mcp.json", ".husky", ".husky/pre-commit",
+                  ".pre-commit-config.yaml", ".npmrc", "web/.npmrc", ".pypirc", ".netrc", "cert.p12", "a/b.pfx",
+                  ".aws", ".aws/credentials", ".aws/config"):
+            self.assertTrue(iwb.protected(p, rules), p)
+            self.assertEqual(iwb.policy_violations([coding_unit(files=[p])], "kennylhilljr/demo"),
+                             [f"u1: protected path: {p}"], p)
+        for p in (".claude/skills/own/SKILL.md", ".claude/skills", "src/claude.py", "docs/agents.md.txt",
+                  "AGENTS.md.bak", "mcp.json", "src/aws/s3.py", "husky.md", "a.p12.txt"):
+            self.assertFalse(iwb.protected(p, rules), p)
 
     def test_expiring_certifications_wait_without_posting(self):
         # regression: certifications expire weekly (cert-latest.json, 2026-11-01 13:00Z); a run started shortly before
@@ -4041,9 +4613,46 @@ class Code(unittest.TestCase):
         self.assertEqual(path[0], dirs[1])
         self.assertEqual(sorted(path), sorted(dirs + ["/usr/bin", "/bin"]))      # nothing added or lost
 
+    def test_drive_env_version_probes_receive_scrubbed_environment(self):
+        # regression (#106): newest_first ran each duplicate runner's --version with iwb's whole environment
+        python = sys.executable
+        allowed = {"HOME": "/tmp/fixture-home", "CLAUDE_CONFIG_DIR": "/tmp/fixture-claude",
+                   "CODEX_HOME": "/tmp/fixture-codex", "IWB_FIXTURE_ALLOWED": "1"}
+        forbidden = {"GH_TOKEN": "ghs_fixture", "GITHUB_TOKEN": "ghp_fixture", "PRBOT_TOKEN": "prbot_fixture",
+                     "UNLISTED_FIXTURE_VAR": "x"}
+        iwb.CONFIG.write_text(json.dumps({**self.PILOT, "drive_env": ["GH_TOKEN", "GITHUB_TOKEN", "PRBOT_TOKEN",
+                                                                      "IWB_FIXTURE_ALLOWED"]}))
+        for tool, versions in (("claude", ("2.1.112", "2.1.281")), ("codex", ("0.150.0", "0.158.0"))):
+            with self.subTest(tool=tool):
+                root = Path(self.tmp.name, f"probe-{tool}")
+                dirs, records = [], []
+                for i, version in enumerate(versions):
+                    d = root / f"bin{i}"
+                    d.mkdir(parents=True)
+                    record = root / f"env{i}.json"
+                    (d / tool).write_text(f"#!{python}\nimport json, os\n"
+                                          f"open({str(record)!r}, 'w').write(json.dumps(dict(os.environ)))\n"
+                                          f"print({version!r})\n")
+                    (d / tool).chmod(0o755)
+                    dirs.append(str(d))
+                    records.append(record)
+                path = iwb.os.pathsep.join(dirs)
+                with mock.patch.dict(iwb.os.environ, {**allowed, **forbidden, "PATH": path}, clear=True):
+                    env = iwb.drive_env()
+                for record in records:
+                    seen = json.loads(record.read_text())
+                    self.assertFalse(set(forbidden) & set(seen), sorted(seen))
+                    for k, v in allowed.items():
+                        self.assertEqual(seen.get(k), v)
+                    for k in ("USER", "LOGNAME", "LANG", "TMPDIR"):
+                        self.assertIn(k, seen)
+                    self.assertEqual(seen["PATH"], path)
+                self.assertFalse(set(forbidden) & set(env))
+                self.assertEqual(env["PATH"].split(iwb.os.pathsep), [dirs[1], dirs[0]])
+
     def test_cli_version_is_forbidden(self):
         with self.assertRaisesRegex(AssertionError, "unguarded CLI launch: claude"):
-            iwb.cli_version("claude")
+            iwb.cli_version("claude", {})
 
     def test_run_ecc_reads_the_json_envelope(self):
         script = Path(self.tmp.name, "ecc")
@@ -4058,6 +4667,70 @@ class Code(unittest.TestCase):
         finally:
             iwb.ECC = saved
         self.assertEqual((code, env["data"]["stop"], err), (3, "no_progress", "drive: FAILED"))
+
+
+class KillGroup(unittest.TestCase):
+    """kill_group with os.killpg faked: macOS returns EPERM from killpg once only zombies are left in the group (#112)."""
+
+    class Proc:
+        pid = 4242
+
+        def __init__(self, exited):
+            self.exited, self.waited = exited, 0
+
+        def poll(self):
+            return 0 if self.exited else None
+
+        def wait(self):
+            self.waited += 1
+            return 0
+
+    def setUp(self):
+        saved = iwb.KILL_GRACE
+        self.addCleanup(setattr, iwb, "KILL_GRACE", saved)
+        iwb.KILL_GRACE = 0.5
+        self.calls = []
+        enter_context(self, mock.patch.object(iwb.time, "sleep", lambda s: None))
+
+    def killpg(self, errors):
+        def fake(pid, sig):
+            self.calls.append(sig)
+            if sig in errors:
+                raise errors[sig]
+        return enter_context(self, mock.patch.object(iwb.os, "killpg", side_effect=fake))
+
+    def test_eperm_from_the_probe_after_the_leader_exits_means_the_group_is_gone(self):
+        self.killpg({0: PermissionError(1, "Operation not permitted")})
+        p = self.Proc(exited=True)
+        iwb.kill_group(p)
+        self.assertEqual(self.calls, [iwb.signal.SIGTERM, 0])
+
+    def test_eperm_from_sigkill_still_reaps_the_leader(self):
+        self.killpg({iwb.signal.SIGKILL: PermissionError(1, "Operation not permitted")})
+        p = self.Proc(exited=False)
+        iwb.kill_group(p)
+        self.assertEqual(self.calls[0], iwb.signal.SIGTERM)
+        self.assertEqual(self.calls[-1], iwb.signal.SIGKILL)
+        self.assertEqual(p.waited, 1)
+
+    def test_a_group_already_gone_at_sigterm_returns(self):
+        self.killpg({iwb.signal.SIGTERM: ProcessLookupError()})
+        p = self.Proc(exited=False)
+        iwb.kill_group(p)
+        self.assertEqual(self.calls, [iwb.signal.SIGTERM])
+        self.assertEqual(p.waited, 0)
+
+
+class Python39Compat(unittest.TestCase):
+    """AGENTS.md requires Python 3.9: TestCase.enterContext is 3.11+, so the tests use enter_context (#112)."""
+
+    def test_no_test_calls_enterContext(self):
+        import ast
+        for path in sorted(Path(ROOT, "tests").glob("*.py")):
+            tree = ast.parse(path.read_text(), str(path))
+            calls = [n.lineno for n in ast.walk(tree)
+                     if isinstance(n, ast.Attribute) and n.attr in ("enterContext", "enterClassContext")]
+            self.assertEqual(calls, [], f"{path.name} calls enterContext (Python 3.11+); use enter_context")
 
 
 class DriveProcess(unittest.TestCase):
@@ -4075,18 +4748,25 @@ class DriveProcess(unittest.TestCase):
         iwb.ECC.write_text(f"#!/bin/sh\nsleep 300 &\necho $! > {self.pidfile}\nwait\n")
         iwb.ECC.chmod(0o755)
 
-    def child_alive(self):
+    def child_alive(self, within=5):
         for _ in range(50):
             if self.pidfile.exists() and self.pidfile.read_text().strip():
                 break
             time.sleep(0.1)
         try:
-            iwb.os.kill(int(self.pidfile.read_text()), 0)
-            return True
+            pid = int(self.pidfile.read_text())
         except (FileNotFoundError, ValueError):
             return False            # killed before it wrote the pid: the child it started is in the killed group
-        except ProcessLookupError:
-            return False
+        # a killed child can still exist for a moment on a loaded runner, so only one that outlives the window is alive (#125)
+        end = time.time() + within
+        while True:
+            try:
+                iwb.os.kill(pid, 0)
+            except (ProcessLookupError, PermissionError):
+                return False        # gone; macOS reports EPERM for zombies (see kill_group)
+            if time.time() >= end:
+                return True
+            time.sleep(0.1)
 
     def test_child_alive_is_false_when_the_pid_was_never_written(self):
         # a loaded machine can kill the stand-in before `echo $!` runs; that failed the suite in a coding run (#41)
@@ -4095,6 +4775,21 @@ class DriveProcess(unittest.TestCase):
         self.pidfile.write_text("")
         self.assertFalse(self.child_alive())
         self.assertLess(time.time() - start, 30)
+
+    def test_child_alive_waits_for_a_child_that_is_still_dying(self):
+        # alive at the first probe, gone a moment later: the race behind the flaky timeout test (#125)
+        p = subprocess.Popen(["sleep", "1"])
+        self.addCleanup(p.wait)
+        self.pidfile.write_text(str(p.pid))
+        threading.Thread(target=p.wait, daemon=True).start()     # reap it the way launchd reaps an orphan
+        self.assertFalse(self.child_alive())
+
+    def test_child_alive_is_true_for_a_child_that_survives(self):
+        p = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.pidfile.write_text(str(p.pid))
+        self.assertTrue(self.child_alive(within=0.5))
 
     def test_bot_stop_kills_the_whole_process_group(self):
         asked = []
@@ -4165,7 +4860,7 @@ class OrchestratorDrift(unittest.TestCase):
         saved = (iwb.ECC, iwb.CONFIG)
         self.addCleanup(lambda: (setattr(iwb, "ECC", saved[0]), setattr(iwb, "CONFIG", saved[1])))
         iwb.ECC, iwb.CONFIG = orch / "bin" / "ecc", Path(tmp.name, "config.json")
-        self.enterContext(mock.patch.object(iwb, "WORK_DIR", Path(tmp.name, "work")))   # its orchestrator.lock
+        enter_context(self, mock.patch.object(iwb, "WORK_DIR", Path(tmp.name, "work")))   # its orchestrator.lock
         self.assertIsNone(iwb.orchestrator_drift())
         git("checkout", "-qb", "feature", cwd=orch)
         Path(orch, "f").write_text("y\n")
@@ -4202,7 +4897,7 @@ class OrchestratorFastForward(unittest.TestCase):
         saved = (iwb.ECC, iwb.CONFIG)
         self.addCleanup(lambda: (setattr(iwb, "ECC", saved[0]), setattr(iwb, "CONFIG", saved[1])))
         iwb.ECC, iwb.CONFIG = self.orch / "bin" / "ecc", Path(self.tmp.name, "config.json")
-        self.enterContext(mock.patch.object(iwb, "WORK_DIR", Path(self.tmp.name, "work")))   # its orchestrator.lock
+        enter_context(self, mock.patch.object(iwb, "WORK_DIR", Path(self.tmp.name, "work")))   # its orchestrator.lock
         self.commit(self.src, "g", "next")                                  # origin moves on after the clone
 
     def commit(self, repo, name, msg):
@@ -5069,7 +5764,7 @@ class Queue(unittest.TestCase):
         self.assertIn(f"held: {self.REPO}#5", out)
 
     def test_a_burst_drains_one_analysis_per_run(self):
-        self.enterContext(mock.patch.object(iwb, "ANALYZE_LIMIT", 1))   # one analysis per run, as before analysis_concurrency
+        enter_context(self, mock.patch.object(iwb, "ANALYZE_LIMIT", 1))   # one analysis per run, as before analysis_concurrency
         def analyze(only=None, limit=None, **kw):
             (key,) = only
             if limit <= 0:
@@ -5181,7 +5876,7 @@ class Queue(unittest.TestCase):
             self.assertNotIn(self.q, d.parents)
 
     def test_the_analysis_limit_is_shared_by_the_issues_in_a_run(self):
-        self.enterContext(mock.patch.object(iwb, "ANALYZE_LIMIT", 1))   # one analysis per run, as before analysis_concurrency
+        enter_context(self, mock.patch.object(iwb, "ANALYZE_LIMIT", 1))   # one analysis per run, as before analysis_concurrency
         seen = []
         iwb.cmd_analyze = lambda only=None, limit=None, **kw: seen.append((limit, sorted(only))) \
             or iwb.SPENT.update(analyze=1)
@@ -5503,7 +6198,7 @@ class Queue(unittest.TestCase):
 
     def test_a_sweep_uses_only_the_budget_the_queued_events_left(self):
         # regression (Codex review of #12, P2): a sweep reset the per-pass limits and could run extra analyses
-        self.enterContext(mock.patch.object(iwb, "ANALYZE_LIMIT", 1))   # one analysis per run, as before analysis_concurrency
+        enter_context(self, mock.patch.object(iwb, "ANALYZE_LIMIT", 1))   # one analysis per run, as before analysis_concurrency
         limits = []
 
         def analyze(only=None, limit=None, **kw):
@@ -5704,7 +6399,7 @@ class QueueRealSteps(Queue):
         # regression (Codex review of #12, P1): the first issue uses the analysis limit; the second has an older
         # approved plan and a new trusted comment that changes the requirements. Its analysis is held, so approval
         # and coding must not run: coding would implement the stale plan.
-        self.enterContext(mock.patch.object(iwb, "ANALYZE_LIMIT", 1))   # one analysis per run, as before analysis_concurrency
+        enter_context(self, mock.patch.object(iwb, "ANALYZE_LIMIT", 1))   # one analysis per run, as before analysis_concurrency
         iwb.cmd_analyze = Queue.real_analyze
         iwb.CONFIG.write_text(json.dumps({"approval_live": True, "coding_live": True}))
         saved = (iwb.post, iwb.prbot.openclaw_attention)
@@ -6635,7 +7330,7 @@ class AutoMerge(AutoMergeFixture):
             def __getattr__(self, name):
                 return getattr(real, name)
         self.addCleanup(lambda: [os.close(fd) for fd in kept])
-        self.enterContext(mock.patch.object(iwb, "SPAWN_RUNS", True))
+        enter_context(self, mock.patch.object(iwb, "SPAWN_RUNS", True))
         with mock.patch.object(iwb, "subprocess", FakeSubprocess()):     # undone before tearDown's RealCliGuard
             self.repair_in_a_process(started)
 
@@ -6653,7 +7348,7 @@ class AutoMerge(AutoMergeFixture):
         with redirect_stdout(io.StringIO()):
             iwb.cmd_code()                                                  # its run is alive: left alone
         self.assertEqual((len(started), self.posts), (1, []))
-        self.enterContext(mock.patch.object(iwb, "run_ecc", self.fake_ecc))
+        enter_context(self, mock.patch.object(iwb, "run_ecc", self.fake_ecc))
         with redirect_stdout(io.StringIO()):
             iwb.run_job(job)                                                # what `iwb code --job` runs
         self.assertEqual(self.pushed, [("claude-dev", REPAIRED, self.BRANCH)])
@@ -6957,8 +7652,8 @@ class EventLog(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.enterContext(mock.patch.object(iwb, "WORK_DIR", Path(self.tmp.name, "work")))
-        self.enterContext(mock.patch.object(iwb, "EVENT_LOG_ERROR", []))
+        enter_context(self, mock.patch.object(iwb, "WORK_DIR", Path(self.tmp.name, "work")))
+        enter_context(self, mock.patch.object(iwb, "EVENT_LOG_ERROR", []))
 
     def lines(self):
         path = iwb.events_path()
@@ -7023,7 +7718,7 @@ class AutoMergeEvents(AutoMergeFixture):
 
     def setUp(self):
         super().setUp()
-        self.enterContext(mock.patch.object(iwb, "WORK_DIR", Path(self.tmp.name, "work")))
+        enter_context(self, mock.patch.object(iwb, "WORK_DIR", Path(self.tmp.name, "work")))
 
     def lines(self):
         return [json.loads(l) for l in iwb.events_path().read_text().splitlines()] if iwb.events_path().exists() else []
@@ -7264,12 +7959,12 @@ class AlertFallback(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.fallback = Path(self.tmp.name, "state", "attention-fallback.jsonl")
-        self.enterContext(mock.patch.object(iwb, "ATTENTION_FALLBACK", self.fallback))
-        self.enterContext(mock.patch.object(iwb, "WORK_DIR", Path(self.tmp.name, "work")))
-        self.enterContext(mock.patch.object(iwb.prbot, "bot_config", lambda bot: {"slug": bot + "-gh"}, create=True))
+        enter_context(self, mock.patch.object(iwb, "ATTENTION_FALLBACK", self.fallback))
+        enter_context(self, mock.patch.object(iwb, "WORK_DIR", Path(self.tmp.name, "work")))
+        enter_context(self, mock.patch.object(iwb.prbot, "bot_config", lambda bot: {"slug": bot + "-gh"}, create=True))
         self.sent = []
         self.result = False
-        self.enterContext(mock.patch.object(iwb.prbot, "openclaw_attention",
+        enter_context(self, mock.patch.object(iwb.prbot, "openclaw_attention",
                                             lambda r, d: self.sent.append((r, d)) or self.result, create=True))
 
     def lines(self):
