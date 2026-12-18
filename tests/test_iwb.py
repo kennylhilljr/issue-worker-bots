@@ -14,6 +14,7 @@ loader.exec_module(iwb)
 _DEFAULT_WORK = tempfile.TemporaryDirectory()      # a test that never patches iwb.WORK_DIR must not write real state
 atexit.register(_DEFAULT_WORK.cleanup)
 iwb.WORK_DIR = Path(_DEFAULT_WORK.name)
+iwb.ATTENTION_FALLBACK = Path(_DEFAULT_WORK.name, "attention-fallback.jsonl")   # likewise
 
 OWNER = "kennylhilljr"
 
@@ -5116,6 +5117,44 @@ class Queue(unittest.TestCase):
         self.assertEqual(self.attempts(self.rejected), [iwb.QUEUE_MAX_ATTEMPTS])
         self.assertIn("gave up", out)
 
+    def alerts(self):
+        """Reasons of the alerts sent through attention(), with prbot's channel faked."""
+        sent = []
+        saved = iwb.prbot.openclaw_attention
+        iwb.prbot.openclaw_attention = lambda r, d: sent.append((r, d)) or True
+        self.addCleanup(lambda: setattr(iwb.prbot, "openclaw_attention", saved))
+        return sent
+
+    def test_a_rejected_file_raises_one_alert_with_its_reason(self):
+        sent = self.alerts()
+        self.event(1, raw="{bad")
+        self.event(2, repo="someone/else")
+        code, _ = self.drain()
+        self.assertEqual(len(self.left(self.rejected)), 2)
+        reasons = sorted(r for r, _ in sent)
+        self.assertEqual(len(reasons), 2)
+        self.assertTrue(all(r.startswith("[iwb] queue file rejected: ") for r in reasons))
+        why = sorted(d["why"] for _, d in sent)
+        self.assertIn("not valid JSON with a repo and an issue number", why[0] + why[1])
+        self.assertIn("is not a worker repository", why[0] + why[1])
+
+    def test_giving_up_after_too_many_attempts_raises_one_alert(self):
+        sent = self.alerts()
+        f = self.event(5)
+        f.write_text(json.dumps({**json.loads(f.read_text()), "attempts": iwb.QUEUE_MAX_ATTEMPTS - 1}))
+        self.failing["intake", f"{self.REPO}#5"] = RuntimeError("down")
+        self.drain()
+        self.assertEqual(len(sent), 1)
+        self.assertIn("queue file rejected", sent[0][0])
+        self.assertIn("attempts", sent[0][1]["why"])
+
+    def test_a_deferred_file_raises_no_alert(self):
+        sent = self.alerts()
+        self.event(5)
+        self.wait.add(("analyze", f"{self.REPO}#5"))
+        self.drain()
+        self.assertEqual(sent, [])
+
     def test_name_collisions_get_a_suffix(self):
         f = self.event(5)
         self.deferred.mkdir()
@@ -7216,6 +7255,117 @@ class ScopeAtGate(AutoMergeFixture):
         self.assertIsNone(iwb.plan_units({"plan_file": "/no/such/plan.json", "work": {}}))
         self.assertIsNone(iwb.plan_units({"work": {}}))
         self.assertEqual(len(iwb.plan_units(json.loads(iwb.STATE.read_text())[self.KEY])), 1)
+
+
+class AlertFallback(unittest.TestCase):
+    """IWB-06: an alert that cannot be delivered is kept in a file, and a crash keeps its traceback."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.fallback = Path(self.tmp.name, "state", "attention-fallback.jsonl")
+        self.enterContext(mock.patch.object(iwb, "ATTENTION_FALLBACK", self.fallback))
+        self.enterContext(mock.patch.object(iwb, "WORK_DIR", Path(self.tmp.name, "work")))
+        self.enterContext(mock.patch.object(iwb.prbot, "bot_config", lambda bot: {"slug": bot + "-gh"}, create=True))
+        self.sent = []
+        self.result = False
+        self.enterContext(mock.patch.object(iwb.prbot, "openclaw_attention",
+                                            lambda r, d: self.sent.append((r, d)) or self.result, create=True))
+
+    def lines(self):
+        return [json.loads(l) for l in self.fallback.read_text().splitlines()] if self.fallback.exists() else []
+
+    def test_an_undelivered_alert_is_appended_to_the_fallback_file(self):
+        with redirect_stdout(io.StringIO()):
+            self.assertIs(iwb.attention("claude-dev", "needs-kenny: o/r#1", {"url": "https://x/1"}), False)
+            iwb.attention("claude-dev", "stalled: o/r#2", {"why": "2h"})
+        a, b = self.lines()
+        self.assertEqual((a["reason"], a["detail"], a["delivered"]),
+                         ("[claude-dev-gh] needs-kenny: o/r#1", {"url": "https://x/1"}, False))
+        self.assertEqual(b["reason"], "[claude-dev-gh] stalled: o/r#2")
+        self.assertRegex(a["ts"], r"^\d{4}-\d\d-\d\dT")
+        self.assertEqual(len(self.sent), 2)                          # still tried the channel first
+
+    def test_a_delivered_alert_or_an_unknown_result_writes_nothing(self):
+        for result in (True, None):
+            self.result = result
+            self.assertIs(iwb.attention("claude-dev", "x", {}), result)
+        self.assertFalse(self.fallback.exists())
+
+    def test_a_channel_that_raises_is_kept_too(self):
+        def boom(r, d):
+            raise RuntimeError("socket closed")
+        with mock.patch.object(iwb.prbot, "openclaw_attention", boom), redirect_stdout(io.StringIO()):
+            self.assertIs(iwb.attention("claude-dev", "x", {"a": 1}), False)
+        line, = self.lines()
+        self.assertEqual(line["detail"]["detail"], {"a": 1})
+        self.assertIn("socket closed", line["detail"]["error"])
+
+    def test_token_shaped_text_is_redacted_in_the_fallback(self):
+        with redirect_stdout(io.StringIO()):
+            iwb.attention("claude-dev", "x", {"problem": "failed with ghp_abcdefghijklmnopqrstuvwxyz0123"})
+        text = self.fallback.read_text()
+        self.assertNotIn("ghp_abcdef", text)
+        self.assertIn("[redacted]", text)
+
+    def test_a_fallback_that_cannot_be_written_never_raises(self):
+        self.fallback.parent.mkdir(parents=True)
+        self.fallback.mkdir()                                        # a directory where the file should be
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertIs(iwb.attention("claude-dev", "x", {}), False)
+        self.assertIn("nor keep it", out.getvalue())
+
+    def test_the_default_fallback_sits_beside_the_event_queues_and_can_be_overridden(self):
+        src = (ROOT / "iwb").read_text()
+        self.assertIn('os.environ.get("IWB_ATTENTION_FALLBACK", EVENTS_ROOT / "attention-fallback.jsonl")', src)
+        self.assertEqual(iwb.EVENTS_ROOT, Path.home() / ".local" / "state" / "github-events")
+
+    def test_a_traceback_goes_to_its_own_log_file_with_secrets_removed(self):
+        try:
+            raise ValueError("bad token ghp_abcdefghijklmnopqrstuvwxyz0123")
+        except ValueError as e:
+            note = iwb.crash_note("o/r#1", "code", e)
+        path = Path(note.split("traceback in ")[1].rstrip(")"))
+        self.assertTrue(path.is_file())
+        self.assertEqual(path.parent, iwb.WORK_DIR / "logs")
+        text = path.read_text()
+        self.assertIn("Traceback (most recent call last)", text)
+        self.assertIn("test_a_traceback_goes_to_its_own_log_file", text)    # the frames, not only the message
+        self.assertNotIn("ghp_abcdef", text)
+        self.assertTrue(note.startswith("ValueError: "))
+        self.assertEqual(oct(path.stat().st_mode & 0o777), "0o600")
+
+    def test_an_unwritable_log_dir_keeps_the_short_message(self):
+        iwb.WORK_DIR.parent.mkdir(parents=True, exist_ok=True)
+        iwb.WORK_DIR.write_text("a file, not a directory")
+        try:
+            raise RuntimeError("boom")
+        except RuntimeError as e:
+            self.assertEqual(iwb.crash_note("o/r#1", "code", e), "RuntimeError: boom")
+
+
+class CrashLogs(unittest.TestCase):
+    """The passes that catch every exception now write its traceback."""
+    KEY = Analyze.KEY
+    setUp, tearDown, fake_gh, run_pass, state = (Analyze.setUp, Analyze.tearDown, Analyze.fake_gh, Analyze.run_pass,
+                                                  Analyze.state)
+
+    def test_a_crash_posting_an_analysis_keeps_its_traceback(self):
+        iwb.WORK_DIR = Path(self.tmp.name, "work")
+        self.addCleanup(lambda: setattr(iwb, "WORK_DIR", Path(_DEFAULT_WORK.name)))
+        saved = iwb.finish_analysis
+        self.addCleanup(lambda: setattr(iwb, "finish_analysis", saved))
+
+        def boom(*a):
+            raise TypeError("post exploded")
+        iwb.finish_analysis = boom
+        self.answers = [answer({"decision": "no_change", "summary": "nothing to do"})]
+        log = self.run_pass()
+        self.assertIn("TypeError: post exploded (traceback in ", log)
+        files = list((iwb.WORK_DIR / "logs").glob("*.log"))
+        self.assertEqual(len(files), 1)
+        self.assertIn("in boom", files[0].read_text())
 
 
 class ReviewFindings(unittest.TestCase):

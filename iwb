@@ -65,7 +65,7 @@
 Sign-in, tokens and repository lists come from prbot (PRBOT_PATH, default ../pr-review-bots/prbot).
 """
 import base64, calendar, copy, datetime, hashlib, importlib.util, json, os, posixpath, pwd, re, shlex, shutil, signal, stat, \
-    subprocess, sys, tempfile, time
+    subprocess, sys, tempfile, time, traceback
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
@@ -1339,7 +1339,7 @@ def finish_analyses(jobs, results, dry_run):
             finish_analysis(job, *result, dry_run)
         except Exception as e:      # retried on the next pass, as when this crashed the whole pass
             mark(job["key"], "failed", f"analysis answer could not be posted; retrying next pass: "
-                 f"{type(e).__name__}: {short(e, 300)}")
+                 f"{crash_note(job['key'], 'analyze', e)}")
 
 
 def finish_analysis(job, answer, err, dry_run):
@@ -1356,7 +1356,7 @@ def finish_analysis(job, answer, err, dry_run):
     if err is not None and not isinstance(err, ValueError):
         delay = record_failure(key, entry, "analysis_failed_at", err)    # was an uncaught crash of the whole pass
         mark(key, "failed", f"analysis crashed; retrying in {delay // 60} minutes: "
-             f"{type(err).__name__}: {short(err, 300)}", "analyze", entry)
+             f"{crash_note(key, 'analyze', err)}", "analyze", entry)
         return
     stuck = "bot:blocked"
     if err is None and answer.get("decision") == "no_change" and job.get("revision_pending"):
@@ -1431,8 +1431,61 @@ def bot_login(bot):
 
 def attention(bot, reason, detail):
     """Tell OpenClaw something needs Kenny. All bots share one Slack identity, so the reason starts with the
-    worker bot's GitHub App login, e.g. "[claude-dev-gh] blocked: owner/repo#12", or [iwb] for an unknown bot."""
-    return prbot.openclaw_attention(f"[{bot_login(bot)}] {reason}", detail)
+    worker bot's GitHub App login, e.g. "[claude-dev-gh] blocked: owner/repo#12", or [iwb] for an unknown bot.
+    When prbot reports that it could not deliver (False), or raises, the event goes to ATTENTION_FALLBACK instead,
+    so no alert is lost. Returns what prbot returned (False after an exception)."""
+    full = f"[{bot_login(bot)}] {reason}"
+    try:
+        sent = prbot.openclaw_attention(full, detail)
+    except Exception as e:
+        sent, detail = False, {"detail": detail, "error": f"{type(e).__name__}: {short(e, 200)}"}
+    if sent is False:                       # None (a fake, an older prbot) is not a failure report
+        attention_fallback(full, detail)
+    return sent
+
+
+def redact(text):
+    return TRACE_TOKENISH.sub("[redacted]", text)
+
+
+def attention_fallback(reason, detail):
+    """Append an undelivered alert to ATTENTION_FALLBACK, one JSON line, token-shaped strings removed. Never raises."""
+    try:
+        line = redact(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "reason": reason,
+                                  "detail": detail, "delivered": False}, default=str, separators=(",", ":")))
+        ATTENTION_FALLBACK.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(ATTENTION_FALLBACK, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, (line + "\n").encode())
+        finally:
+            os.close(fd)
+        log(f"could not deliver the alert {short(reason, 100)}; kept in {ATTENTION_FALLBACK}")
+    except Exception as e:
+        log(f"could not deliver the alert {short(reason, 100)} nor keep it: {type(e).__name__}: {short(e, 200)}")
+
+
+def write_traceback(key, step, exc):
+    """The full traceback of an exception that a pass caught, in its own file under WORK_DIR/logs, so the log line
+    can keep a short message. Returns the path, or None when it could not be written (never raises)."""
+    try:
+        d = WORK_DIR / "logs"
+        d.mkdir(parents=True, exist_ok=True)
+        path = d / f"{utc_stamp()}-{os.getpid()}-{re.sub(r'[^A-Za-z0-9._-]', '_', key)}-{step}.log"
+        text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(fd, redact(f"{key} {step}\n{text}").encode())
+        finally:
+            os.close(fd)
+        return path
+    except Exception:
+        return None
+
+
+def crash_note(key, step, exc):
+    """`TypeName: short message`, plus where its traceback was written."""
+    path = write_traceback(key, step, exc)
+    return f"{type(exc).__name__}: {short(exc, 300)}" + (f" (traceback in {path})" if path else "")
 
 
 def tell_openclaw(bot, repo, number, title, slug, model, answer, url):
@@ -2996,6 +3049,11 @@ TOKENISH = re.compile(r"(?i)\b(?:gh[pousr]_\w{16,}|github_pat_\w{16,}|sk-[\w-]{1
                       r"|(?:token|key|secret|password)[\"']?\s*[:=]\s*[\"']?[^\s\"']{8,}|\b[A-Za-z0-9+/_-]{32,}={0,2}")
 
 
+# TOKENISH without its last rule (any 32 or more characters of base64 alphabet), which would also eat the long
+# path and module names of a traceback.
+TRACE_TOKENISH = re.compile(TOKENISH.pattern[:TOKENISH.pattern.rindex("|\\b[A-Za-z0-9+/_-]{32,}")])
+
+
 def short(text, n=200):
     """Orchestrator output for a comment: token-shaped strings removed (prbot has no redaction helper), then cut."""
     t = TOKENISH.sub("[redacted]", " ".join(str(text).split()))
@@ -4548,8 +4606,7 @@ def run_job(job, ecc=None):
                          [tuple(f) for f in job["findings"]], job["sha"], job["runner"])
     except Exception as e:          # never leave the job to be picked again every pass
         delay = record_failure(key, entry, "work_failed_at", e) if isinstance(entry, dict) else RETRY_AFTER
-        log(f"{key}: {step} could not run; retrying in {delay // 60} minutes: "
-            f"{type(e).__name__}: {short(e, 300)}")
+        log(f"{key}: {step} could not run; retrying in {delay // 60} minutes: {crash_note(key, step, e)}")
     finally:
         save_state(state, since)
 
@@ -4863,6 +4920,7 @@ def cmd_tick():
 # Issues held back only by a per-pass limit stay for the next run, a minute later. The issue queue does intake,
 # analysis and approval; an issue that is ready to code is handed to the code queue, whose job runs the coding.
 EVENTS_ROOT = Path.home() / ".local" / "state" / "github-events"
+ATTENTION_FALLBACK = Path(os.environ.get("IWB_ATTENTION_FALLBACK", EVENTS_ROOT / "attention-fallback.jsonl"))
 QUEUE_DEFAULT = EVENTS_ROOT / "iwb"
 CODE_QUEUE_DEFAULT = EVENTS_ROOT / "iwb-code"
 QUEUE_DIR = Path(os.environ.get("IWB_QUEUE_DIR", QUEUE_DEFAULT))
@@ -4935,6 +4993,12 @@ def free_name(dest, name):
     return target
 
 
+def rejected_alert(name, why, target):
+    """One attention alert for a queue file that went to the rejected folder, with the reason: nothing else tells
+    anyone, and launchd stops looking at the file once it is gone from the queue."""
+    attention("iwb", f"queue file rejected: {name}", {"why": short(why, 300), "moved_to": str(target)})
+
+
 def move_out(f, dest, why):
     """Move a queue entry by renaming it: a file, a folder with its contents, or a symlink as the link itself (a
     rename never follows it)."""
@@ -4942,6 +5006,7 @@ def move_out(f, dest, why):
     target = free_name(dest, f.name)
     os.replace(f, target)
     log(f"queue: {f.name}: {why}; moved to {target}")
+    rejected_alert(f.name, why, target)
 
 
 def write_event(dest, name, ev, tmp_dir):
@@ -4977,6 +5042,7 @@ def defer(f, ev, deferred, rejected, why, count=True):
     f.unlink(missing_ok=True)
     if dest == rejected:
         log(f"queue: {f.name}: {why}, attempt {ev['attempts']} of {QUEUE_MAX_ATTEMPTS}; gave up, moved to {target}")
+        rejected_alert(f.name, f"{why} after {ev['attempts']} attempts", target)
     elif count:
         log(f"queue: {f.name}: {why}, attempt {ev['attempts']}; moved to {target} until the hourly tick")
     else:

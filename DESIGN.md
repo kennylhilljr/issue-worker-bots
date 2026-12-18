@@ -219,6 +219,8 @@ Red at the base. The red check already runs at approval. The approval entry now 
 
 Scope at the gate. `pr_gate` runs `scope_problems` over the PR's changed files (old paths of renames included, from the files read already) against the approved plan's unit scopes and the repair units' scopes. Publish checked the same rule when the run finished; the gate checks it again because the branch can move after the push. A violation hands the PR to Kenny, like a protected path.
 
+Alerts are not lost. `attention()` hands the alert to `prbot.openclaw_attention`; a `False` result (or an exception) appends the event to `attention-fallback.jsonl`, so a closed OpenClaw gateway leaves a record. A queue file moved to the rejected folder calls `attention()` once with the reason, since launchd stops seeing it once it leaves the queue. Exceptions that a pass catches broadly now keep their traceback in a per-run file under the state directory's `logs/` (secrets removed, mode 0600); the log line keeps the short message and the path.
+
 ## Budgets and limits
 
 | Limit | Default | On reaching it |
