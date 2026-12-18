@@ -3900,6 +3900,17 @@ def alert_stalled_failures(state, only=None, now=None):
                         {"field": stuck[0], "since": stuck[1]})
 
 
+def plan_units(entry):
+    """The units whose scope the PR may touch: the approved plan's, plus the repair round's (which share the plan's
+    files). None when the plan file can't be read: the scope check then stays out of it."""
+    try:
+        units = json.loads(Path(entry["plan_file"]).read_text())["units"]
+        units = units + list((entry["work"].get("repair") or {}).get("units") or [])
+        return units if all(isinstance(u["scope"]["files"], list) for u in units) else None
+    except PLAN_ERRORS:
+        return None
+
+
 def pr_gate(entry, facts, repo, worker_login, reviewer_login):
     """What to do with a worker's open PR: ("merged" | "closed" | "wait" | "kenny", why), ("repair", (review,
     findings)), or ("accept", (review, P3 findings)) when everything but the acceptance run on the head passed."""
@@ -3932,6 +3943,10 @@ def pr_gate(entry, facts, repo, worker_login, reviewer_login):
     bad = [f for f in facts["files"] if protected(f, rules)]
     if bad:
         return "kenny", "the PR changes protected paths: " + ", ".join(f"`{f}`" for f in sorted(set(bad)))
+    units = plan_units(entry)
+    outside = scope_problems(facts["files"], units, repo) if units else []   # the files are already fetched
+    if outside:
+        return "kenny", "the PR changes files the approved plan doesn't allow: " + "; ".join(sorted(set(outside)))
     failing = [c["name"] for c in facts["checks"] if c["status"] == "completed" and c["conclusion"] not in CHECK_OK]
     if failing:
         return "kenny", "checks fail on the head: " + ", ".join(f"`{c}`" for c in failing)

@@ -217,6 +217,8 @@ Events: `record_event` appends one line per transition to `events.jsonl` in `WOR
 
 Red at the base. The red check already runs at approval. The approval entry now keeps its result (`approval.red`: per unit whether it is mechanical, per command whether it failed on the unchanged code), and `merge_now` requires one such command per non-mechanical unit to pass on the head. The requirement applies only to an approval that holds this evidence, so entries approved before the change, approvals by rule, and mechanical or documentation units behave as before; `require_red_at_merge: false` removes it. The analysis prompt asks for `criteria` with `covered_by_unit`, checked only when the issue body has unchecked checkboxes (`require_criteria: false` removes that check). The static half (the plan lint's vacuous-acceptance finding) lives in the orchestrator.
 
+Scope at the gate. `pr_gate` runs `scope_problems` over the PR's changed files (old paths of renames included, from the files read already) against the approved plan's unit scopes and the repair units' scopes. Publish checked the same rule when the run finished; the gate checks it again because the branch can move after the push. A violation hands the PR to Kenny, like a protected path.
+
 ## Budgets and limits
 
 | Limit | Default | On reaching it |

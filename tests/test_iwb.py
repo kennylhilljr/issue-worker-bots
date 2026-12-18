@@ -7178,6 +7178,46 @@ class AnalyzeCriteria(unittest.TestCase):
         self.assertEqual(self.state()["analysis"]["criteria"], crit)
 
 
+class ScopeAtGate(AutoMergeFixture):
+    """IWB-05: the gate re-checks the PR's files against the union of the plan's unit scopes."""
+
+    def test_a_file_outside_the_plan_goes_to_kenny(self):
+        self.files = [{"file": "src/parser.py", "old": ""}, {"file": "docs/extra.md", "old": ""}]
+        self.run_pass()
+        self.assert_needs_kenny("`docs/extra.md` is outside the plan's scope")
+        self.assertEqual(self.accepted, [])
+
+    def test_a_rename_out_of_scope_counts_through_its_old_name(self):
+        self.files = [{"file": "src/parser.py", "old": "src/secret_old.py"}]
+        self.run_pass()
+        self.assert_needs_kenny("`src/secret_old.py` is outside the plan's scope")
+
+    def test_the_union_of_the_unit_scopes_is_allowed(self):
+        self.units = [coding_unit("u1", ["src/parser.py"]), coding_unit("u2", ["src/other.py"])]
+        self.save_entry()
+        self.files = [{"file": "src/parser.py", "old": ""}, {"file": "src/other.py", "old": ""}]
+        self.run_pass()
+        self.assertEqual(len(self.merges()), 1)
+
+    def test_repair_units_do_not_widen_the_scope(self):
+        self.save_entry(repair={"status": "pushed", "units": [coding_unit("repair-1", ["src/parser.py"])]})
+        self.files = [{"file": "src/parser.py", "old": ""}, {"file": "src/new.py", "old": ""}]
+        self.run_pass()
+        self.assert_needs_kenny("`src/new.py` is outside the plan's scope")
+
+    def test_scope_problems_runs_in_pr_gate_with_no_new_reads(self):
+        reads = []
+        iwb.prbot.gh_read = lambda args: reads.append(args[1]) or self.fake_gh(args)
+        self.run_pass()
+        self.assertEqual(len(self.merges()), 1)
+        self.assertEqual(len([r for r in reads if "/files" in r]), 1)    # the PR's files, read once, serve the scope check
+
+    def test_an_unreadable_plan_skips_the_scope_check(self):
+        self.assertIsNone(iwb.plan_units({"plan_file": "/no/such/plan.json", "work": {}}))
+        self.assertIsNone(iwb.plan_units({"work": {}}))
+        self.assertEqual(len(iwb.plan_units(json.loads(iwb.STATE.read_text())[self.KEY])), 1)
+
+
 class ReviewFindings(unittest.TestCase):
     def test_list_items_headings_and_fences(self):
         body = review(HEAD, "Overall fine.\n\n" + P2_FINDING + "\n  more detail\n" + P3_FINDING + "\n\n---\n\n"
