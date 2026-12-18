@@ -3418,6 +3418,14 @@ class CodexMcpPreflight(unittest.TestCase):
                 self.assertFalse(self.calls[0]["home"].exists())
                 self.assertTrue((self.real / "auth.json").exists())
 
+    def test_probe_home_failure_refuses(self):
+        # a probe home that can't be made stops the step like any other preflight failure, not as a raw OSError
+        with mock.patch.object(iwb.tempfile, "mkdtemp", side_effect=OSError("No space left on device")):
+            with self.assertRaises(iwb.CodexConfigError) as e:
+                self.servers()
+        self.assertIn("No space left on device", str(e.exception))
+        self.assertEqual((self.logins, self.calls), ([], []))
+
     def test_token_shaped_output_is_redacted(self):
         self.result = (1, "", "error: ghp_" + "a" * 36)
         with self.assertRaises(iwb.CodexConfigError) as e:

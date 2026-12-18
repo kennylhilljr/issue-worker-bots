@@ -842,9 +842,10 @@ def codex_mcp_servers(env, cwd):
     CodexConfigError when either fails or the list isn't the JSON list it prints (codex-cli 0.178.0: [] with no
     servers, else objects with a "name"), so an unreadable config never passes."""
     real = Path(env.get("CODEX_HOME") or Path(env.get("HOME") or Path.home(), ".codex"))
-    home = tempfile.mkdtemp(prefix="iwb-codex-home-")
-    probe = {**env, "CODEX_HOME": home}
+    home = None
     try:
+        home = tempfile.mkdtemp(prefix="iwb-codex-home-")
+        probe = {**env, "CODEX_HOME": home}
         if (real / "auth.json").is_file():
             for name in ("auth.json", "auth.lock"):
                 os.symlink(real / name, Path(home, name))
@@ -860,7 +861,8 @@ def codex_mcp_servers(env, cwd):
             raise
         raise CodexConfigError(f"`codex mcp list` could not run: {short(e, 200)}")
     finally:
-        shutil.rmtree(home, ignore_errors=True)       # removes the symlinks, never their targets
+        if home:
+            shutil.rmtree(home, ignore_errors=True)   # removes the symlinks, never their targets
     if code != 0:
         raise CodexConfigError(f"`codex mcp list` failed (exit {code}): {short(err or out, 200)}")
     try:
