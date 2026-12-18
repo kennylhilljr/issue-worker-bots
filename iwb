@@ -106,11 +106,55 @@ OUTCOME_RANK = {"held": 1, "waiting": 2, "deferred": 3, "failed": 4, "rejected":
 SPENT = {"intake": 0, "analyze": 0, "approve": 0, "code": 0}
 
 
-def mark(key, outcome, msg=None):
+def mark(key, outcome, msg=None, step=None, entry=None):
+    """Record the outcome of a step for an issue and log `msg`. A failure that says why (and a deferral from a
+    step that names itself) also becomes one line of events.jsonl; `entry` adds its attempt and duration."""
     if OUTCOME_RANK[outcome] > OUTCOME_RANK.get(OUTCOME.get(key), 0):
         OUTCOME[key] = outcome
     if msg:
         log(f"{key}: {msg}")
+        if outcome in ("failed", "rejected") or outcome == "deferred" and step:
+            record_event(key, step, outcome, entry)
+
+
+EVENT_LOG_ERROR = []        # the first write error of the process, so a broken disk is logged once, not every line
+
+
+def events_path():
+    return WORK_DIR / "events.jsonl"
+
+
+def record_event(key, step, outcome, entry=None, runner=None, cost_usd=None, attempt=None, now=None):
+    """Append one JSON line to events.jsonl under WORK_DIR for a transition: ts, key, step, outcome, duration_s
+    (since this entry's previous event, or its pick-up; null when unknown), runner, cost_usd (null unless the
+    entry's work records one), attempt (the try number: fail_count for a failure, one more for anything else).
+    Never raises into the caller: a write error is logged once and the pass goes on. Sets entry["last_event_at"]."""
+    try:
+        now = time.time() if now is None else now
+        e = entry if isinstance(entry, dict) else {}
+        w = e.get("work") if isinstance(e.get("work"), dict) else {}
+        num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+        prev = e.get("last_event_at") if num(e.get("last_event_at")) else e.get("picked_up_at")
+        fails = e.get("fail_count") if isinstance(e.get("fail_count"), int) else 0
+        cost = cost_usd if num(cost_usd) else (w.get("cost_usd") if num(w.get("cost_usd")) else None)
+        line = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)), "key": key, "step": step,
+                "outcome": outcome, "duration_s": round(now - prev, 1) if num(prev) and now >= prev else None,
+                "runner": runner or w.get("runner") or e.get("agent"), "cost_usd": cost,
+                "attempt": attempt if attempt is not None else (max(fails, 1) if outcome in ("failed", "deferred")
+                                                                else fails + 1)}
+        path = events_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, (json.dumps(line, separators=(",", ":")) + "\n").encode())    # one write: lines never mix
+        finally:
+            os.close(fd)
+        if isinstance(entry, dict):
+            entry["last_event_at"] = now
+    except Exception as err:
+        if not EVENT_LOG_ERROR:
+            EVENT_LOG_ERROR.append(err)
+            log(f"{key}: could not write {events_path()}: {type(err).__name__}: {str(err)[:200]}")
 
 
 def parse_state_file():
@@ -402,6 +446,7 @@ def cmd_intake(dry_run=False, baseline=False, limit=LIMIT, only=None, repo_filte
                 continue
             state[key] = {"agent": agent, "picked_up_at": time.time(), "comment": url}
             state["_last_agent"] = agent
+            record_event(key, "intake", "picked-up", state[key])
             log(f"{key}: picked up by {WORKERS[agent]}-gh ({reason}) {url}")
     if not dry_run:
         save_state(state, since)
@@ -1267,12 +1312,12 @@ def finish_analysis(job, answer, err, dry_run):
         return
     if isinstance(err, (RuntimeError, subprocess.SubprocessError, SystemExit)):
         delay = record_failure(key, entry, "analysis_failed_at", err)
-        mark(key, "failed", f"analysis could not run; retrying in {delay // 60} minutes: {err}")
+        mark(key, "failed", f"analysis could not run; retrying in {delay // 60} minutes: {err}", "analyze", entry)
         return
     if err is not None and not isinstance(err, ValueError):
         delay = record_failure(key, entry, "analysis_failed_at", err)    # was an uncaught crash of the whole pass
         mark(key, "failed", f"analysis crashed; retrying in {delay // 60} minutes: "
-             f"{type(err).__name__}: {short(err, 300)}")
+             f"{type(err).__name__}: {short(err, 300)}", "analyze", entry)
         return
     stuck = "bot:blocked"
     if err is None and answer.get("decision") == "no_change" and job.get("revision_pending"):
@@ -1322,6 +1367,7 @@ def finish_analysis(job, answer, err, dry_run):
         entry["handled_at"] = replan_at
     entry["analysis"] = {"decision": answer["decision"], "at": time.time(), "model": model, "comment": url,
                          "digest": digest}
+    record_event(key, "analyze", answer["decision"], entry, runner=job["agent"])
     clear_failures(entry)
     tell_openclaw(bot, repo, number, issue["title"], slug, model, answer, url)
     log(f"{key}: posted {answer['decision']} ({label}) {url}")
@@ -2110,6 +2156,8 @@ def cmd_approve(dry_run=False, limit=APPROVE_LIMIT, only=None, repo_filter=None)
                 entry["approval"] = {"verdict": "approve", "level": "auto", "plan_digest": digest,
                                      "source_digest": digest, "approver": slug, "model": None,
                                      "at": time.time(), "comment": url}
+                record_event(key, "approve", "approve", entry, runner="rule")
+                clear_failures(entry)
                 log(f"{key}: approved by rule, no model {url}")
                 continue
             runs += 1                          # only a model review counts against the per-pass limit
@@ -2134,7 +2182,7 @@ def cmd_approve(dry_run=False, limit=APPROVE_LIMIT, only=None, repo_filter=None)
             continue
         except (RuntimeError, subprocess.SubprocessError, SystemExit, ValueError) as e:
             record_failure(key, entry, "approval_failed_at", e)
-            mark(key, "failed", f"approval could not finish; will retry: {e}")
+            mark(key, "failed", f"approval could not finish; will retry: {e}", "approve", entry)
             continue
         finally:
             if work:
@@ -2147,6 +2195,7 @@ def cmd_approve(dry_run=False, limit=APPROVE_LIMIT, only=None, repo_filter=None)
         if dry_run:
             log(f"{key}: would post ({v['verdict']}):\n{body}")
             continue
+        record_event(key, "approve", v["verdict"], entry, runner=approver_agent)
         clear_failures(entry)
         if v["verdict"] == "approve":
             units = apply_verdict(units, v)
@@ -3111,6 +3160,7 @@ def block(entry, bot, repo, number, title, body, problem):
     entry["blocked"] = True
     entry["work"] = {**(entry.get("work") or {}), "status": "blocked", "at": time.time(), "comment": url,
                      "problem": problem[:300]}
+    record_event(f"{repo}#{number}", "code", "blocked", entry)
     attention(bot, f"blocked: {repo}#{number}", {"url": url, "title": title, "problem": problem[:300]})
     log(f"{repo}#{number}: blocked ({problem[:120]}) {url}")
 
@@ -3476,6 +3526,7 @@ def code_plan(key, entry, issue, state, since, ecc):
     entry.setdefault("branches", []).append({"branch": branch, "sha": sha, "run_id": run_id,
                                              "plan_digest": w["plan_digest"], "at": time.time()})
     w.update(status="pushed", default=default, pr_body=body)
+    record_event(key, "code", "pushed", entry)
     clear_failures(entry)
     save_state(state, since)        # pushed: a retry opens the PR from this branch and never pushes again
     finish_pr(key, entry, issue, state, since)
@@ -3551,7 +3602,7 @@ def finish_pr(key, entry, issue, state, since):
             rec["ready"] = True
     except RuntimeError as e:
         delay = record_failure(key, entry, "work_failed_at", e)
-        mark(key, "failed", f"pull request for `{w['branch']}` not finished; retrying in {delay // 60} minutes: {e}")
+        mark(key, "failed", f"pull request for `{w['branch']}` not finished; retrying in {delay // 60} minutes: {e}", "pr", entry)
         return
     for old in entry["branches"]:
         if old is not rec and old.get("pr") and not old.get("closed"):
@@ -3568,9 +3619,10 @@ def finish_pr(key, entry, issue, state, since):
                             f"{rec['pr']}", "bot:pr-open")
     except RuntimeError as e:       # still "pushed": the next try skips the steps above that are done
         delay = record_failure(key, entry, "work_failed_at", e)
-        mark(key, "failed", f"could not label the issue bot:pr-open; retrying in {delay // 60} minutes: {e}")
+        mark(key, "failed", f"could not label the issue bot:pr-open; retrying in {delay // 60} minutes: {e}", "pr", entry)
         return
     w.update(status="pr-open", done_at=time.time())
+    record_event(key, "pr", "pr-open", entry)
     clear_failures(entry)
 
 
@@ -3920,9 +3972,11 @@ def mark_landed(key, entry, how, sha):
     w.pop("problem", None)
     if how == "closed":
         entry["closed"] = True
+        record_event(key, "gate", "closed", entry)
         log(f"{key}: the issue was closed; leaving {w['pr']} alone")
         return
     w.update(status="merged", merge_sha=sha, merged_at=time.time())
+    record_event(key, "gate", "merged-elsewhere", entry)
     w["comment"] = post(WORKERS[entry["agent"]], repo, number, f"{W_MARKER}\n{w['pr']} was merged.", "bot:done")
     log(f"{key}: PR merged by someone else {w['pr']}")
 
@@ -3947,6 +4001,7 @@ def needs_kenny(key, entry, why):
                f"GitHub can merge it cleanly. Nothing more happens here until Kenny merges or closes it.",
                "bot:needs-kenny")
     w.update(status="needs-kenny", at=time.time(), comment=url, problem=short(why, 300))
+    record_event(key, "gate", "needs-kenny", entry)
     attention(worker, f"needs-kenny: {key}", {"url": w["pr"], "problem": short(why, 300)})
     log(f"{key}: PR waits for Kenny ({short(why, 160)}) {url}")
 
@@ -4063,6 +4118,7 @@ def repair_round(key, entry, issue, state, since, ecc, review, findings, sha, ru
     finally:
         in_use.__exit__()
     w["repair"].update(status="pushed", sha=new, done_at=time.time())
+    record_event(key, "repair", "pushed", entry)
     clear_failures(entry)
     try:
         run_gh_as(worker, repo, ["issue", "comment", number, "-R", repo, "--body",
@@ -4105,6 +4161,7 @@ def merge_now(key, entry, facts, review, minor, commands):
         return
     merged = merge_pr(worker, repo, pr["number"], pr["sha"], pr["title"])
     w.update(status="merged", merge_sha=merged, merged_at=time.time())
+    record_event(key, "merge", "merged", entry)
     note = (" Minor (P3) findings left for later: " + "; ".join(short(t.splitlines()[0], 160) for _, t in minor)
             + ".") if minor else ""
     try:
@@ -4207,7 +4264,7 @@ def review_prs(keys, state, since, ecc, dry_run, runs, limit, conf, running=None
         except (RuntimeError, subprocess.SubprocessError, SystemExit, OSError) as e:
             if action == "repair":
                 record_failure(key, entry, "work_failed_at", e)
-            mark(key, "failed", f"PR step ({action}) could not run; retrying next pass: {e}")
+            mark(key, "failed", f"PR step ({action}) could not run; retrying next pass: {e}", action, entry)
         save_state(state, since)
     return runs
 
@@ -4660,7 +4717,7 @@ def cmd_code(dry_run=False, limit=None, ecc=None, only=None, review=True, intake
                     running[key] = rec
             except (RuntimeError, subprocess.SubprocessError, SystemExit, OSError) as e:
                 delay = record_failure(key, entry, "work_failed_at", e)
-                mark(key, "failed", f"{step} could not run; retrying in {delay // 60} minutes: {e}")
+                mark(key, "failed", f"{step} could not run; retrying in {delay // 60} minutes: {e}", step, entry)
         if not dry_run:
             alert_stalled_failures(state, only)
         if review:                          # step 5, after the coding above: review, one repair round, merge

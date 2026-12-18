@@ -1,5 +1,5 @@
 """Tests for iwb intake. No network: GitHub reads and bot posts are faked. Run: python3 -m unittest discover -s tests"""
-import importlib.util, io, json, os, re, shlex, shutil, tempfile, time, unittest
+import atexit, importlib.util, io, json, os, re, shlex, shutil, tempfile, time, unittest
 from unittest import mock
 import contextlib
 from contextlib import redirect_stderr, redirect_stdout
@@ -11,6 +11,9 @@ os.environ["PRBOT_PATH"] = str(ROOT / "tests" / "prbot_stub.py")   # no ../pr-re
 loader = SourceFileLoader("iwb", str(ROOT / "iwb"))
 iwb = importlib.util.module_from_spec(importlib.util.spec_from_loader("iwb", loader))
 loader.exec_module(iwb)
+_DEFAULT_WORK = tempfile.TemporaryDirectory()      # a test that never patches iwb.WORK_DIR must not write real state
+atexit.register(_DEFAULT_WORK.cleanup)
+iwb.WORK_DIR = Path(_DEFAULT_WORK.name)
 
 OWNER = "kennylhilljr"
 
@@ -352,6 +355,18 @@ class Intake(unittest.TestCase):
         self.events = {3: [("bot:work", OWNER)], 4: [("bot:work", "stranger")]}
         self.run_pass()
         self.assertEqual([n for n, _ in self.picked], [1, 3, 7])
+
+    def test_pick_up_records_picked_up_at_and_one_event(self):
+        iwb.WORK_DIR = Path(self.tmp.name, "work")
+        self.addCleanup(lambda: setattr(iwb, "WORK_DIR", Path(_DEFAULT_WORK.name)))
+        self.issues = [issue(1)]
+        before = time.time()
+        self.run_pass()
+        entry = json.loads(iwb.STATE.read_text())["kennylhilljr/demo#1"]
+        self.assertGreaterEqual(entry["picked_up_at"], before)
+        self.assertAlmostEqual(entry["last_event_at"], entry["picked_up_at"], delta=5)
+        line, = [json.loads(l) for l in iwb.events_path().read_text().splitlines()]
+        self.assertEqual((line["key"], line["step"], line["outcome"]), ("kennylhilljr/demo#1", "intake", "picked-up"))
 
     def test_trusted_openers_from_config(self):
         # real case: every open issue in Kenny's repos is opened by his own openclaw-ops-assist[bot]
@@ -6880,6 +6895,135 @@ class StallAlerts(AutoMergeFixture):
         e.pop("blocked")
         iwb.alert_stalled_failures(state, only={"other/repo#1"})
         self.assertEqual(self.events, [])
+
+
+class EventLog(unittest.TestCase):
+    """IWB-03: one JSON line per transition in events.jsonl under the state dir; writing never raises."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.enterContext(mock.patch.object(iwb, "WORK_DIR", Path(self.tmp.name, "work")))
+        self.enterContext(mock.patch.object(iwb, "EVENT_LOG_ERROR", []))
+
+    def lines(self):
+        path = iwb.events_path()
+        return [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
+
+    def test_the_log_lives_in_the_state_dir(self):
+        self.assertEqual(iwb.events_path(), Path(self.tmp.name, "work", "events.jsonl"))
+
+    def test_line_shape_and_defaults(self):
+        entry = {"agent": "claude", "picked_up_at": 1000.0}
+        iwb.record_event("o/r#1", "analyze", "plan", entry, now=1090.5)
+        line, = self.lines()
+        self.assertEqual(sorted(line), ["attempt", "cost_usd", "duration_s", "key", "outcome", "runner", "step", "ts"])
+        self.assertEqual((line["key"], line["step"], line["outcome"]), ("o/r#1", "analyze", "plan"))
+        self.assertEqual((line["duration_s"], line["runner"], line["cost_usd"], line["attempt"]),
+                         (90.5, "claude", None, 1))
+        self.assertRegex(line["ts"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertEqual(entry["last_event_at"], 1090.5)
+
+    def test_duration_runs_from_the_previous_event_and_cost_comes_from_the_entry(self):
+        entry = {"agent": "codex", "picked_up_at": 0.0, "last_event_at": 500.0, "fail_count": 2,
+                 "work": {"runner": "claude", "cost_usd": 0.42}}
+        iwb.record_event("o/r#1", "code", "failed", entry, now=800.0)
+        iwb.record_event("o/r#1", "code", "pushed", entry, now=900.0)
+        first, second = self.lines()
+        self.assertEqual((first["duration_s"], first["runner"], first["cost_usd"], first["attempt"]),
+                         (300.0, "claude", 0.42, 2))
+        self.assertEqual((second["duration_s"], second["attempt"]), (100.0, 3))
+
+    def test_unknown_values_are_null(self):
+        iwb.record_event("o/r#2", "gate", "needs-kenny", None)
+        line, = self.lines()
+        self.assertEqual((line["duration_s"], line["runner"], line["cost_usd"]), (None, None, None))
+        iwb.record_event("o/r#2", "gate", "x", {"work": {"cost_usd": "free"}, "picked_up_at": "soon"})
+        self.assertEqual(self.lines()[1]["cost_usd"], None)
+        self.assertEqual(self.lines()[1]["duration_s"], None)
+
+    def test_a_write_error_never_reaches_the_caller_and_is_logged_once(self):
+        Path(self.tmp.name, "work").write_text("a file, not a directory")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            iwb.record_event("o/r#1", "analyze", "plan", {"agent": "claude"})
+            iwb.record_event("o/r#1", "analyze", "plan", {"agent": "claude"})
+        self.assertEqual(out.getvalue().count("could not write"), 1)
+
+    def test_mark_writes_failures_and_skips_waits(self):
+        saved = dict(iwb.OUTCOME)
+        self.addCleanup(lambda: (iwb.OUTCOME.clear(), iwb.OUTCOME.update(saved)))
+        with redirect_stdout(io.StringIO()):
+            iwb.mark("o/r#1", "waiting", "coding waits")
+            iwb.mark("o/r#1", "held", "limit")
+            iwb.mark("o/r#1", "deferred", "could not read the issue")
+            iwb.mark("o/r#1", "failed", "analysis could not run", "analyze", {"agent": "claude", "fail_count": 1})
+            iwb.mark("o/r#2", "failed", "queued event failed")
+        a, b = self.lines()
+        self.assertEqual((a["step"], a["outcome"], a["attempt"]), ("analyze", "failed", 1))
+        self.assertEqual((b["key"], b["step"], b["outcome"]), ("o/r#2", None, "failed"))
+
+
+class AutoMergeEvents(AutoMergeFixture):
+    """IWB-03 through the merge gate."""
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(mock.patch.object(iwb, "WORK_DIR", Path(self.tmp.name, "work")))
+
+    def lines(self):
+        return [json.loads(l) for l in iwb.events_path().read_text().splitlines()] if iwb.events_path().exists() else []
+
+    def test_a_merge_writes_one_event_with_its_duration(self):
+        data = json.loads(iwb.STATE.read_text())
+        data[self.KEY]["picked_up_at"] = time.time() - 600
+        iwb.STATE.write_text(json.dumps(data))
+        self.run_pass()
+        line, = self.lines()
+        self.assertEqual((line["key"], line["step"], line["outcome"], line["runner"]),
+                         (self.KEY, "merge", "merged", "claude"))
+        self.assertGreaterEqual(line["duration_s"], 600)
+        self.assertEqual(json.loads(iwb.STATE.read_text())[self.KEY]["last_event_at"] > 0, True)
+
+    def test_needs_kenny_writes_one_event(self):
+        self.pr["user"] = "kennylhilljr"
+        self.run_pass()
+        line, = self.lines()
+        self.assertEqual((line["step"], line["outcome"]), ("gate", "needs-kenny"))
+
+    def test_a_waiting_pr_writes_nothing(self):
+        self.reviews = []
+        self.run_pass()
+        self.assertEqual(self.lines(), [])
+
+    def test_an_unwritable_log_does_not_stop_the_merge(self):
+        iwb.events_path().mkdir(parents=True)           # a directory where the file should be: every write fails
+        self.run_pass()
+        self.assertEqual(self.work()["status"], "merged")
+
+
+class AnalyzeEvents(unittest.TestCase):
+    KEY = Analyze.KEY
+    setUp, tearDown, fake_gh, run_pass, state = (Analyze.setUp, Analyze.tearDown, Analyze.fake_gh, Analyze.run_pass,
+                                                  Analyze.state)
+
+    def lines(self):
+        return [json.loads(l) for l in iwb.events_path().read_text().splitlines()] if iwb.events_path().exists() else []
+
+    def test_an_analysis_and_a_failure_each_write_one_event(self):
+        iwb.WORK_DIR = Path(self.tmp.name, "work")
+        self.answers = [RuntimeError("usage limit")]
+        self.run_pass()
+        failed, = self.lines()
+        self.assertEqual((failed["step"], failed["outcome"], failed["attempt"], failed["runner"]),
+                         ("analyze", "failed", 1, "claude"))
+        data = json.loads(iwb.STATE.read_text())
+        data[self.KEY]["analysis_failed_at"] = time.time() - 7200
+        iwb.STATE.write_text(json.dumps(data))
+        self.answers = [answer({"decision": "no_change", "summary": "nothing to do"})]
+        self.run_pass()
+        done = self.lines()[1]
+        self.assertEqual((done["step"], done["outcome"], done["attempt"]), ("analyze", "no_change", 2))
 
 
 class ReviewFindings(unittest.TestCase):

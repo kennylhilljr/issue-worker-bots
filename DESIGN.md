@@ -213,6 +213,8 @@ Waiting without noise was the gap: a PR that waits only logged a line. `iwb` now
 
 Retries back off. `fail_count` counts the failed tries of an entry in a row, including the analysis and coding failures that never touched `attempts`. The wait before the next try is `min(RETRY_AFTER * 2^n, 6 hours)` with n the failures before the latest one, so an hour, two, four, then six. One exception makes retries faster, never slower: a first failure that looks transient waits ten minutes. The fifth failure sends one attention alert, guarded by `alerted_at`. Any success clears the count. The stall alert for a failed try that nothing retried waits for the backoff delay plus an hour when that is longer than 3 hours.
 
+Events: `record_event` appends one line per transition to `events.jsonl` in `WORK_DIR` (`ts`, `key`, `step`, `outcome`, `duration_s`, `runner`, `cost_usd`, `attempt`). The duration of an event runs from the previous event of the same issue (kept as `last_event_at` in its state entry), and from `picked_up_at` for the first one, so summing durations gives issue-to-merge time and the gaps between steps show idle time. Cost is null until a runner reports it. The write is one `O_APPEND` write and any error is swallowed after one log line.
+
 ## Budgets and limits
 
 | Limit | Default | On reaching it |
