@@ -1,10 +1,10 @@
-![issue-worker-bots: claude-dev-gh and codex-dev-gh picking up issues](docs/assets/readme-header.webp)
+![issue-worker-bots: claude-dev-gh and codex-dev-gh picking up issues, with claude-pr-gh, codex-pr-gh and openclaw-ops-assist alongside](docs/assets/readme-header.webp)
 
 <p align="center">
   <img alt="Python 3.9+" src="https://img.shields.io/badge/Python-3.9%2B-3776AB?style=flat-square&logo=python&logoColor=white">
   <img alt="Runtime dependencies: Python standard library" src="https://img.shields.io/badge/runtime%20dependencies-standard%20library-0F172A?style=flat-square">
   <img alt="Tests: unittest" src="https://img.shields.io/badge/tests-unittest-22C55E?style=flat-square">
-  <img alt="Bots: claude-dev-gh and codex-dev-gh" src="https://img.shields.io/badge/bots-claude--dev--gh%20%C2%B7%20codex--dev--gh-5F72F6?style=flat-square">
+  <img alt="Bots: claude-dev-gh and codex-dev-gh, with claude-pr-gh, codex-pr-gh and openclaw-ops-assist" src="https://img.shields.io/badge/bots-claude--dev--gh%20%C2%B7%20codex--dev--gh%20%C2%B7%20claude--pr--gh%20%C2%B7%20codex--pr--gh%20%C2%B7%20openclaw--ops--assist-5F72F6?style=flat-square">
 </p>
 
 # issue-worker-bots
