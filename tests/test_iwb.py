@@ -392,12 +392,57 @@ class AgentsOff(unittest.TestCase):
         self.assertEqual(iwb.quota_reset("Claude AI usage limit reached|1794547200", now), 1794547200)
         self.assertEqual(iwb.quota_reset("usage limit reached|9999999999", now), now + iwb.QUOTA_MAX_WAIT)
 
+    def test_a_quoted_usage_limit_in_a_json_log_turns_nobody_off(self):
+        # real attempt logs: runs that read this repository's tests have the phrase in a command's output, while a
+        # CLI out of usage ends with its own error event
+        def event(**e):
+            return "[stdout] " + json.dumps(e)
+        said = CODEX_LIMIT[len("ERROR: "):]
+        for line in (event(type="turn.failed", error={"message": said}), event(type="error", message=said),
+                     event(type="result", is_error=True, result=said)):
+            self.assertEqual(iwb.usage_limit_line("[stdout] {}\n" + line), said)
+        for line in (event(type="item.completed", item={"type": "command_execution", "aggregated_output": said}),
+                     event(type="item.completed", item={"type": "agent_message", "text": said}),
+                     event(type="result", is_error=False, result=said), event(type="error", message=None),
+                     "[stdout] {" + said):
+            self.assertIsNone(iwb.usage_limit_line(line), line)
+        for said in ("You exceeded your current quota, please check your plan", "Credit balance is too low",
+                     "API Error: Your credit balance is too low"):
+            self.assertEqual(iwb.usage_limit_line(said), said)
+        saved = iwb.WORK_DIR
+        self.addCleanup(setattr, iwb, "WORK_DIR", saved)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        iwb.WORK_DIR = Path(tmp.name)
+        d = iwb.WORK_DIR / "ecc-state" / "logs" / "run"
+        d.mkdir(parents=True)
+        (d / "u-attempt1.status.json").write_text(json.dumps({"argv": ["claude", "-p"]}))
+        (d / "u-attempt1.log").write_text(event(type="item.completed", item={"aggregated_output": CODEX_LIMIT}) + "\n"
+                                          + event(type="turn.completed") + "\n")
+        self.assertIsNone(iwb.runner_quota("run"))
+
     def test_stand_in_model_differs_from_the_planners(self):
         self.assertEqual(iwb.stand_in_model("claude", "opus", {}), {"model": "sonnet", "effort": "high"})
         self.assertEqual(iwb.stand_in_model("claude", "sonnet", {}), {"model": "opus", "effort": "high"})
         conf = {"stand_in_models": {"claude": {"model": "haiku", "effort": "low"}}}
         self.assertEqual(iwb.stand_in_model("claude", "opus", conf), {"model": "haiku", "effort": "high"})
         self.assertEqual(iwb.stand_in_model("codex", "gpt-6-astra", {})["model"], "gpt-5.6-sol")
+        self.assertEqual(iwb.stand_in_model("claude", "claude-opus-5-5", conf={"stand_in_models": {"claude": {
+            "model": "opus"}}})["model"], "sonnet")                      # an alias of the planner's own model
+        for bad in (["sonnet"], {"claude": "haiku"}, {"claude": {"effort": "low"}}, {"claude": {"model": 5}}):
+            self.assertEqual(iwb.stand_in_model("claude", "opus", {"stand_in_models": bad})["model"], "sonnet")
+
+    def test_a_plan_is_never_judged_by_the_model_that_wrote_it(self):
+        saved = iwb.CONFIG
+        self.addCleanup(setattr, iwb, "CONFIG", saved)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        iwb.CONFIG = Path(tmp.name, "config.json")
+        for agent, model, other in (("claude", "sonnet", "opus"), ("codex", "gpt-5.6-sol", "gpt-6-astra")):
+            conf = {k: {agent: {"model": model}} for k in ("analysis_models", "stand_in_models")}
+            iwb.CONFIG.write_text(json.dumps(conf))          # every configured model is the planner's
+            for planner in (model, None):                    # None: an entry that didn't record it
+                self.assertEqual(iwb.stand_in_model(agent, planner, conf)["model"], other)
 
 
 class Intake(unittest.TestCase):

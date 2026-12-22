@@ -1041,12 +1041,36 @@ def run_cli(cmd, stdin, cwd=None, timeout=MODEL_TIMEOUT, env=None):
 READONLY_TOOLS = "Read,Grep,Glob,Agent"   # the only built-in tools a read-only Claude run has (#116)
 
 
+def cli_error(line):
+    """What a line of a CLI's output says as the CLI itself: the message of a JSON error event (Codex `error` and
+    `turn.failed`, a Claude Code `result` with `is_error`), "" for any other JSON event, since those carry what the
+    model or its commands said, or a plain line as it is. The orchestrator's "[stdout] " prefix is dropped."""
+    line = re.sub(r"^\[(?:stdout|stderr)\]\s*", "", line.strip())
+    if not line.startswith("{"):
+        return line
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return ""
+    if event.get("type") == "result":
+        said = event.get("result") if event.get("is_error") is True else ""
+    elif event.get("type") in ("error", "turn.failed"):
+        said = event.get("message") or event.get("error")
+        said = said.get("message") if isinstance(said, dict) else said
+    else:
+        said = ""
+    return said.strip() if isinstance(said, str) else ""
+
+
 def usage_limit_line(text):
-    """The line in which a CLI says it is out of usage, or None. Only a line that starts with the message, among the
-    last few: the rest of a failed run's output quotes the issue and the repository's files."""
-    for line in [x.strip() for x in (text or "").splitlines() if x.strip()][-3:]:
-        if QUOTA_RX.match(re.sub(r"^(?:ERROR:\s*|(?:Claude )?(?:AI )?(?=usage limit))", "", line, flags=re.I)):
-            return line
+    """The message in which a CLI says it is out of usage, or None. Only one that a line of the CLI's own (cli_error)
+    starts with, among the last few: the rest of a failed run's output quotes the issue and the repository's files,
+    and a false match would turn the agent off and bring in a stand-in."""
+    for line in [x for x in (text or "").splitlines() if x.strip()][-3:]:
+        said = cli_error(line)
+        if QUOTA_RX.match(re.sub(r"^(?:(?:API )?Error:\s*)?(?:(?:Claude )?(?:AI )?(?=usage limit)|"
+                                 r"your? (?=exceeded|credit))?", "", said, flags=re.I)):
+            return said
     return None
 
 
@@ -2344,10 +2368,18 @@ def plan_digest(units):
 
 
 def stand_in_model(agent, planner_model, conf):
-    """The stand-in approver's model: the first configured one that isn't the model that wrote the plan."""
-    picks = [{**STAND_IN_MODELS[agent], **conf.get("stand_in_models", {}).get(agent, {})}, STAND_IN_MODELS[agent],
-             {**ANALYSIS_MODELS[agent], **conf.get("analysis_models", {}).get(agent, {})}]
-    return {**next((m for m in picks if m["model"] != planner_model), picks[0]), "effort": "high"}
+    """The stand-in approver's model: the first one that isn't the model that wrote the plan. The two built-in ones
+    come last and differ from each other, so there always is one. An alias and a full name of it ("opus",
+    "claude-opus-5-5") count as the same model."""
+    table = conf.get("stand_in_models")
+    own = table.get(agent) if isinstance(table, dict) else None
+    if table is not None and not isinstance(table, dict) or own is not None and not (
+            isinstance(own, dict) and isinstance(own.get("model"), str) and own["model"]):
+        log_once('config.json stand_in_models must look like {"claude": {"model": "sonnet"}}; using the default')
+        own = None
+    planner = planner_model or analysis_model(agent)["model"]
+    picks = ([own] if own else []) + [STAND_IN_MODELS[agent], analysis_model(agent), ANALYSIS_MODELS[agent]]
+    return {**next(m for m in picks if m["model"] not in planner and planner not in m["model"]), "effort": "high"}
 
 
 def plan_approver(entry, level, state, conf):
@@ -3297,14 +3329,14 @@ def runner_quota(run_id):
             text = f.read_text(errors="replace")
         except OSError:
             continue
-        m = QUOTA_RX.search(text)
-        if not m:
+        limit = usage_limit_line(text)
+        if not limit:
             continue
         try:
             runner = Path(json.loads(f.with_suffix(".status.json").read_text())["argv"][0]).name
         except (OSError, ValueError, KeyError, IndexError, TypeError):
             runner = None
-        return runner, short(m[0]), quota_reset(m[0])
+        return runner, short(limit), quota_reset(limit)
     return None
 
 
