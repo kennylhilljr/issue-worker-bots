@@ -305,13 +305,109 @@ def issue(n, user=OWNER, labels=(), assignees=(), title="t"):
             "labels": [{"name": l} for l in labels], "assignees": [{"login": a, "type": t} for a, t in assignees]}
 
 
+def iso_in(seconds):
+    """A config.json "agents_off" time `seconds` from now, with an offset."""
+    return time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() + seconds))
+
+
+CODEX_LIMIT = ("ERROR: You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits "
+               "or try again at Dec 26th, 2026 6:02 PM.")
+
+
+def usage_limit(agent, seconds=7200):
+    return iwb.UsageLimit(agent, "You've hit your usage limit", time.time() + seconds)
+
+
+class AgentsOff(unittest.TestCase):
+    """When an agent counts as off, and who covers for it (issue #134)."""
+
+    def setUp(self):
+        iwb.CONFIG_LOGGED.clear()
+        self.addCleanup(iwb.CONFIG_LOGGED.clear)
+
+    def off(self, value, now=None):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            until = iwb.configured_off("codex", {"agents_off": value}, now)
+        return until, out.getvalue()
+
+    def test_a_time_ahead_turns_the_agent_off_until_then(self):
+        at = 1798326120                                              # 2026-12-26 18:02 in New York
+        for text in ("2026-12-26T18:02:00-05:00", "2026-12-26T23:02:00Z", "2026-12-26T23:02:00+00:00"):
+            self.assertEqual(self.off({"codex": text}, now=at - 60), (at, ""))
+        until, log = self.off({"codex": "2026-12-26T18:02:00-05:00"}, now=at)
+        self.assertEqual(until, 0)                                   # back by itself, and the leftover is logged
+        self.assertIn("is in the past", log)
+
+    def test_malformed_values_mean_not_off_and_are_logged_once(self):
+        for bad in ("2099-01-01T00:00:00", "soon", "", 4102444800, True, None, ["2099-01-01T00:00:00Z"]):
+            with self.subTest(value=bad):
+                iwb.CONFIG_LOGGED.clear()
+                until, log = self.off({"codex": bad})
+                self.assertEqual(until, 0)
+                self.assertIn("agents_off codex must be an ISO 8601 time with an offset", log)
+                self.assertEqual(self.off({"codex": bad}), (0, ""))
+        for bad in ("codex", ["codex"], 3):
+            iwb.CONFIG_LOGGED.clear()
+            until, log = self.off(bad)
+            self.assertEqual(until, 0)
+            self.assertIn("agents_off must be an object", log)
+        self.assertIn("ignoring the other names", self.off({"gemini": "2099-01-01T00:00:00Z"})[1])
+
+    def test_a_token_in_the_wrong_place_is_not_logged(self):
+        self.assertNotIn("ghp_", self.off({"codex": "ghp_" + "a" * 36})[1])
+
+    def test_the_other_agent_covers_until_both_are_off(self):
+        conf, later = {"agents_off": {"codex": iso_in(3600)}}, time.time() + 7200
+        self.assertEqual([iwb.covering_agent(a, {}, conf) for a in ("claude", "codex")], ["claude", "claude"])
+        self.assertEqual([iwb.covering_agent(a, {"_runner_quota": {"claude": later}}, {}) for a in ("claude", "codex")],
+                         ["codex", "codex"])
+        self.assertIsNone(iwb.covering_agent("codex", {"_runner_quota": {"claude": later}}, conf))
+        self.assertEqual(iwb.covering_agent("codex", {"_runner_quota": {"codex": time.time() - 1}}, {}), "codex")
+        self.assertEqual(iwb.agent_off_until("codex", {"_runner_quota": {"codex": later}}, conf), later)   # the later one
+        self.assertEqual(iwb.agent_off_until("codex", {"_runner_quota": {"codex": "x"}}, {}), 0)
+
+    def test_off_windows_are_remembered(self):
+        state, conf = {}, {"agents_off": {"codex": iso_in(3600)}}
+        iwb.record_off_windows({}, {})
+        iwb.record_off_windows(state, conf)
+        ((start, end),) = state["_agent_off"]["codex"]
+        self.assertAlmostEqual(end - start, 3600, delta=5)
+        iwb.record_off_windows(state, conf)
+        self.assertEqual(state["_agent_off"]["codex"][0][0], start)  # the same window, not a second one
+        iwb.record_off_windows(state, {})                            # switched back on early: the window ends now
+        ((_, end),) = state["_agent_off"]["codex"]
+        self.assertLessEqual(end, time.time())
+        state["_agent_off"] = {"codex": ["junk", [1, 2], [None, 5]], "claude": 7}
+        iwb.record_off_windows(state, {})
+        self.assertEqual(state["_agent_off"], {})                    # malformed or old windows never count
+
+    def test_only_a_clis_own_closing_line_is_a_usage_limit(self):
+        self.assertEqual(iwb.usage_limit_line("skills list.\n" + CODEX_LIMIT + "\n" + CODEX_LIMIT + "\n"), CODEX_LIMIT)
+        for line in ("Claude AI usage limit reached|1794543660", "You've hit your limit · resets 3am"):
+            self.assertEqual(iwb.usage_limit_line(line), line)
+        for text in (CODEX_LIMIT + "\n1\n2\n3\nERROR: stream closed", "the README says You've hit your usage limit", "", None):
+            self.assertIsNone(iwb.usage_limit_line(text))
+        now = 1794540000
+        self.assertEqual(iwb.quota_reset("Claude AI usage limit reached|1794547200", now), 1794547200)
+        self.assertEqual(iwb.quota_reset("usage limit reached|9999999999", now), now + iwb.QUOTA_MAX_WAIT)
+
+    def test_stand_in_model_differs_from_the_planners(self):
+        self.assertEqual(iwb.stand_in_model("claude", "opus", {}), {"model": "sonnet", "effort": "high"})
+        self.assertEqual(iwb.stand_in_model("claude", "sonnet", {}), {"model": "opus", "effort": "high"})
+        conf = {"stand_in_models": {"claude": {"model": "haiku", "effort": "low"}}}
+        self.assertEqual(iwb.stand_in_model("claude", "opus", conf), {"model": "haiku", "effort": "high"})
+        self.assertEqual(iwb.stand_in_model("codex", "gpt-6-astra", {})["model"], "gpt-5.6-sol")
+
+
 class Intake(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         p = iwb.prbot
         self.saved = {k: getattr(p, k) for k in ("load_config", "installed_repos", "gh_read")}
-        self.saved_iwb = {"STATE": iwb.STATE, "pick_up": iwb.pick_up}
+        self.saved_iwb = {"STATE": iwb.STATE, "CONFIG": iwb.CONFIG, "pick_up": iwb.pick_up}
         iwb.STATE = Path(self.tmp.name, "state.json")
+        iwb.CONFIG = Path(self.tmp.name, "no-config.json")       # never the host's own default_agent or agents_off
         p.load_config = lambda: {"claude-dev": {"owner": OWNER, "slug": "claude-dev-gh"},
                                  "codex-dev": {"owner": OWNER, "slug": "codex-dev-gh"}}
         p.installed_repos = lambda bot: {"kennylhilljr/demo"}
@@ -378,6 +474,38 @@ class Intake(unittest.TestCase):
         self.issues = [issue(1), issue(2), issue(3, labels=["agent:claude"]), issue(4)]
         self.run_pass()
         self.assertEqual(self.picked, [(1, "claude"), (2, "codex"), (3, "claude"), (4, "codex")])
+
+    def configure(self, **conf):
+        iwb.CONFIG_LOGGED.clear()
+        iwb.CONFIG = Path(self.tmp.name, "config.json")
+        iwb.CONFIG.write_text(json.dumps(conf))
+
+    def test_default_agent_takes_unlabeled_issues(self):
+        self.configure(default_agent="claude")
+        self.issues = [issue(1), issue(2), issue(3, labels=["agent:codex"]), issue(4)]
+        self.run_pass()
+        self.assertEqual(self.picked, [(1, "claude"), (2, "claude"), (3, "codex"), (4, "claude")])
+
+    def test_a_bad_default_agent_is_logged_and_ignored(self):
+        for bad in ("gemini", ["claude"], 1):
+            self.configure(default_agent=bad)
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(iwb.choose_agent(issue(1), {"_last_agent": "claude"}), "codex")
+            self.assertIn("default_agent must be claude or codex", out.getvalue())
+
+    def test_the_agent_that_is_on_takes_every_new_issue(self):
+        for off, on in (("codex", "claude"), ("claude", "codex")):
+            with self.subTest(off=off):
+                self.picked.clear()
+                iwb.STATE.unlink(missing_ok=True)
+                self.configure(agents_off={off: iso_in(3600)}, default_agent=off)
+                self.issues = [issue(1), issue(2), issue(3, labels=[f"agent:{off}"])]
+                log = self.run_pass()
+                self.assertEqual(self.picked, [(1, on), (2, on), (3, on)])
+                state = json.loads(iwb.STATE.read_text())
+                self.assertEqual(state["kennylhilljr/demo#3"]["covers"], off)
+                self.assertNotIn("covers", state["kennylhilljr/demo#1"])
+                self.assertIn(f"labeled `agent:{off}`, but `{off}` is off until", log)
 
     def test_each_issue_once_even_without_state(self):
         self.issues = [issue(1), issue(2)]
@@ -602,6 +730,101 @@ class Analyze(unittest.TestCase):
         self.assertEqual(len(failed), 1)                                # one failure doesn't lose the other answer
         (ok,) = set(keys[3:]) - set(failed)
         self.assertEqual(state[ok]["analysis"]["decision"], "no_change")
+
+    def off_issues(self, codex=3, claude=1, **state):
+        """State with `codex` codex issues sorting before `claude` claude issues. Returns their keys."""
+        keys = [f"kennylhilljr/demo#{n}" for n in range(1, codex + claude + 1)]
+        iwb.STATE.write_text(json.dumps({**{k: {"agent": "codex" if i < codex else "claude", "picked_up_at": 1}
+                                            for i, k in enumerate(keys)}, **state}))
+        return keys
+
+    def analyzed(self, keys):
+        state = json.loads(iwb.STATE.read_text())
+        return [k for k in keys if "analysis" in state[k]]
+
+    def test_an_agent_out_of_usage_never_starves_the_other_ones_issues(self):
+        # regression (issue #134): from 2026-12-20 three codex issues failed on the usage limit in every pass and used
+        # up all three analyses, so no claude issue was analyzed for days
+        keys = self.off_issues()
+        ran = []
+
+        def model(agent, prompt, stdin, cwd):
+            ran.append(agent)
+            if agent == "codex":
+                raise usage_limit("codex")
+            return answer({"decision": "no_change", "summary": "nothing to do"})
+        iwb.run_model = model
+        log = self.run_pass()
+        self.assertEqual(sorted(ran), ["claude"] * 3 + ["codex"] * 3)          # claude took over in the same pass
+        self.assertEqual(self.analyzed(keys), keys[:3])
+        self.assertIn("codex is off until", log)
+        self.run_pass()
+        self.assertEqual(self.analyzed(keys), keys)
+        self.assertEqual(ran.count("codex"), 3)                                # not asked again while it is off
+        state = json.loads(iwb.STATE.read_text())
+        self.assertGreater(state["_runner_quota"]["codex"], time.time())
+        self.assertFalse([k for k in keys if "analysis_failed_at" in state[k]])
+        self.assertEqual({bot for bot, _, _ in self.posts}, {"claude-dev"})
+
+    def test_agents_that_cannot_run_spend_nothing(self):
+        keys = self.off_issues(_runner_quota={"claude": time.time() + 3600})
+        iwb.CONFIG.write_text(json.dumps({"agents_off": {"codex": iso_in(3600)}}))
+        before = iwb.SPENT["analyze"]
+        log = self.run_pass()
+        self.assertEqual((self.agents, self.analyzed(keys), iwb.SPENT["analyze"]), ([], [], before))
+        self.assertIn("no other agent can cover", log)
+        self.assertNotIn("waits for the next pass (limit", log)
+
+    def test_an_off_agents_failure_and_label_hold_nothing_up(self):
+        iwb.STATE.write_text(json.dumps({self.KEY: {"agent": "codex", "analysis_failed_at": time.time() - 60}}))
+        iwb.CONFIG.write_text(json.dumps({"agents_off": {"codex": iso_in(3600)}}))
+        self.issue["labels"] = ["bot:queued", "agent:codex"]
+        self.answers = [answer({"decision": "plan", "summary": "s", "units": [unit("a")]})]
+        log = self.run_pass()
+        self.assertIn("handed from codex-dev-gh to claude-dev-gh, although it is labeled agent:codex: "
+                      "`codex` is off until", log)
+        self.assertEqual((self.agents, self.posts[0][:2]), (["claude"], ("claude-dev", "bot:planned")))
+        self.assertEqual((self.state()["agent"], self.state()["covers"]), ("claude", "codex"))
+        self.assertNotIn("analysis_failed_at", self.state())     # codex's failure must not become claude's cooldown
+        # codex is back, the label is still there: claude's plan is kept, not dropped and analyzed again
+        iwb.CONFIG.write_text("{}")
+        self.run_pass()
+        self.assertEqual((self.state()["agent"], len(self.agents)), ("claude", 1))
+        # the label is taken off and later put back: that is Kenny switching the worker, as before
+        self.issue["labels"] = ["bot:planned"]
+        self.run_pass()
+        self.assertNotIn("covers", self.state())
+        self.issue["labels"] = ["bot:planned", "agent:codex"]
+        self.answers = [answer({"decision": "no_change", "summary": "s"})]
+        self.run_pass()
+        self.assertEqual((self.state()["agent"], self.agents), ("codex", ["claude", "codex"]))
+
+    def test_a_label_for_an_off_agent_keeps_the_worker_and_its_plan(self):
+        self.answers = [answer({"decision": "plan", "summary": "s", "units": [unit("a")]})]
+        self.run_pass()
+        iwb.CONFIG.write_text(json.dumps({"agents_off": {"codex": iso_in(3600)}}))
+        self.issue["labels"] = ["agent:codex"]
+        log = self.run_pass()
+        self.assertIn("labeled agent:codex, but `codex` is off until", log)
+        self.assertEqual((self.state()["agent"], len(self.agents)), ("claude", 1))
+        self.assertEqual(self.state()["analysis"]["decision"], "plan")
+
+    def test_the_issue_changes_hands_only_with_a_posted_analysis(self):
+        # else a codex plan would count as claude's, and codex's own review bot could approve it once codex is back
+        iwb.STATE.write_text(json.dumps({self.KEY: {"agent": "codex", "attempts": 1}}))
+        iwb.CONFIG.write_text(json.dumps({"agents_off": {"codex": iso_in(3600)}}))
+        self.answers = [RuntimeError("outage")]
+        self.run_pass()
+        self.assertEqual((self.state()["agent"], self.state()["analysis_failed_by"]), ("codex", "claude"))
+        self.run_pass()
+        self.assertEqual(len(self.agents), 1)                    # claude's own failure still waits its hour
+        state = json.loads(iwb.STATE.read_text())
+        state[self.KEY].pop("analysis_failed_at")
+        iwb.STATE.write_text(json.dumps(state))
+        self.answers = ["no json"]
+        self.run_pass()
+        self.assertEqual(self.state()["attempts"], 1)            # codex's unusable answer doesn't count against claude
+        self.assertNotIn("blocked", self.state())
 
     def test_plan_is_posted_and_saved(self):
         self.answers = [answer({"decision": "plan", "summary": "Add a retry loop.",
@@ -1818,6 +2041,81 @@ class Approve(unittest.TestCase):
         saved = json.loads(Path(self.entry()["plan_file"]).read_text())["units"][0]
         self.assertIn("python3 -m pytest -q", saved["acceptance"]["commands"])
 
+    def test_a_stand_in_approves_while_the_approver_is_off(self):
+        # issue #134: claude's plan with codex off: claude's review bot, another model than the planner's, and it says so
+        iwb.CONFIG.write_text(json.dumps({"agents_off": {"codex": iso_in(3600)}}))
+        for tier in (1, 2):
+            with self.subTest(tier=tier):
+                self.models.clear(), self.posts.clear()
+                self.plan(code_unit(tier=tier))
+                state = json.loads(iwb.STATE.read_text())
+                state[self.KEY]["analysis"]["model"] = "opus"
+                state[self.KEY]["approval_failed_at"] = time.time() - 60       # codex failed a minute ago
+                iwb.STATE.write_text(json.dumps(state))
+                self.verdicts = [{"verdict": "approve", "summary": "ok"}]
+                self.run_pass()
+                self.assertEqual(self.models, [("claude", {"model": "sonnet", "effort": "high"})])
+                (bot, label, body), = self.posts
+                self.assertEqual((bot, label), ("claude", "bot:approved"))
+                self.assertIn("Stand-in approval: `codex` is off until", body)
+                self.assertIn("from the same model family as the planner", body)
+                self.assertNotIn("a different model family", body)
+                ap = self.entry()["approval"]
+                self.assertEqual((ap["approver"], ap["model"], ap["stand_in_for"]), ("claude-pr-gh", "sonnet", "codex"))
+
+    def test_the_normal_approver_is_used_while_it_is_on(self):
+        # a codex plan is approved by claude whether codex is off or not: that is the usual cross-family approval
+        iwb.CONFIG.write_text(json.dumps({"agents_off": {"codex": iso_in(3600)}}))
+        self.plan(code_unit(tier=2), agent="codex")
+        self.verdicts = [{"verdict": "approve", "summary": "ok"}]
+        self.run_pass()
+        self.assertEqual(self.models, [("claude", {"model": "opus", "effort": "high"})])
+        self.assertIn("a different model family from the planner", self.posts[0][2])
+        self.assertNotIn("Stand-in", self.posts[0][2])
+        self.assertNotIn("stand_in_for", self.entry()["approval"])
+
+    def test_a_limit_found_during_approval_brings_in_the_stand_in(self):
+        self.plan(code_unit())
+        good, seen = iwb.run_model, []
+
+        def model(agent, *a, **k):
+            seen.append(agent)
+            if agent in limited:
+                raise usage_limit(agent)
+            return good(agent, *a, **k)
+        iwb.run_model, limited = model, {"codex"}
+        self.verdicts = [{"verdict": "approve", "summary": "ok"}]
+        self.run_pass()
+        self.assertEqual((seen, self.posts[0][0]), (["codex", "claude"], "claude"))
+        self.assertIn("Stand-in approval:", self.posts[0][2])
+        self.assertIn("codex", json.loads(iwb.STATE.read_text())["_runner_quota"])
+        # both out: the plan waits, with no failure recorded and nothing posted
+        self.plan(code_unit()), self.posts.clear(), seen.clear()
+        limited.add("claude")
+        self.run_pass()
+        self.assertEqual((seen, self.posts), (["codex", "claude"], []))
+        self.assertNotIn("approval_failed_at", self.entry())
+        self.run_pass()
+        self.assertEqual(seen, ["codex", "claude"])              # and neither is asked again while both are off
+
+    def test_a_stand_in_gets_past_no_gate(self):
+        iwb.CONFIG.write_text(json.dumps({"agents_off": {"codex": iso_in(3600)}}))
+        self.plan(code_unit(files=[".github/workflows/ci.yml"]))
+        self.run_pass()
+        self.assertEqual((self.models, self.posts[0][:2]), ([], ("claude-dev", "bot:blocked")))
+        self.plan(code_unit())
+        self.red = {"fix": {"runs": [{"command": "x", "exit": 0, "output": ""}], "red": False, "mechanical": False,
+                            "ok": False}}
+        self.verdicts = [{"verdict": "approve", "summary": "ok"}]
+        self.run_pass()
+        self.assertEqual(self.entry()["approval"]["verdict"], "revise")          # the red check still decides
+
+    def test_docs_plan_with_both_agents_off_needs_no_cli(self):
+        iwb.CONFIG.write_text(json.dumps({"agents_off": {"codex": iso_in(3600), "claude": iso_in(3600)}}))
+        self.plan(code_unit("readme", files=["README.md"], cmds=["python3 -m unittest tests.test_readme"]))
+        self.run_pass()
+        self.assertEqual((self.models, self.posts[0][:2]), ([], ("codex", "bot:approved")))
+
     def saved_commands(self):
         return json.loads(Path(self.entry()["plan_file"]).read_text())["units"][0]["acceptance"]["commands"]
 
@@ -2140,6 +2438,16 @@ class Scan(ScanFixture):
         for pair in (["-c", 'web_search="disabled"'], ["--disable", "apps"], ["--disable", "plugins"]):
             self.assertIn(pair, pairs)
         self.assertEqual(json.loads(iwb.STATE.read_text())["_last_scan_agent"], "claude")
+
+    def test_an_agent_that_is_off_is_not_asked_to_scan(self):
+        iwb.STATE.write_text(json.dumps({"_last_scan_agent": "claude", "_runner_quota": {"codex": time.time() + 3600}}))
+        self.scan(force=True)
+        self.assertEqual([c[0] for c in self.cmds], ["claude"])
+        state = json.loads(iwb.STATE.read_text())
+        state["_runner_quota"]["claude"] = time.time() + 3600
+        iwb.STATE.write_text(json.dumps(state))
+        self.scan(force=True)
+        self.assertEqual(len(self.cmds), 1)
 
     def test_multi_agent_keeps_the_readonly_boundary(self):
         # issue #115: subagents may run (Claude Code's Agent tool, Codex multi_agent_v2), but the parent's limits
@@ -3206,6 +3514,20 @@ class ReadOnlyModel(unittest.TestCase):
             self.assertEqual([v for v in values if re.search(r"apps|plugins|web_search|mcp", v)
                               and v != 'web_search="disabled"'], [])
 
+    def test_a_usage_limit_is_told_apart_from_other_failures(self):
+        with mock.patch.object(iwb, "run_cli", lambda *a, **k: (1, "", "log\n" + CODEX_LIMIT + "\n")):
+            with self.assertRaises(iwb.UsageLimit) as caught:
+                self.run_codex()
+        self.assertEqual(caught.exception.agent, "codex")
+        self.assertGreaterEqual(caught.exception.until, time.time() + iwb.RETRY_AFTER - 5)
+        self.assertLessEqual(caught.exception.until, time.time() + iwb.QUOTA_MAX_WAIT + 5)
+        # an issue or file quoting the message earlier in the output is not the CLI's own limit
+        quoted = CODEX_LIMIT + "\n" + "x\n" * 5 + "ERROR: stream disconnected"
+        with mock.patch.object(iwb, "run_cli", lambda *a, **k: (1, "", quoted)):
+            with self.assertRaises(RuntimeError) as caught:
+                self.run_codex()
+        self.assertNotIsInstance(caught.exception, iwb.UsageLimit)
+
     def test_default_model_runs_isolated(self):
         self.assertEqual(self.run_codex(), "the answer")
         (call,) = self.calls
@@ -3901,6 +4223,7 @@ class Code(unittest.TestCase):
         # regression: on 2026-11-11 the codex login ran out of credits; every attempt failed in seconds with
         # "You've hit your usage limit", drive stopped with needs_owner and five codex issues were blocked in 15 min
         self.approve_plan([coding_unit()], agent="codex")
+        iwb.CONFIG.write_text(json.dumps({**self.PILOT, "runner_fallback": False}))   # wait rather than hand over
         self.ecc_results["drive"] = (3, {"ok": False, "data": {"stop": "needs_owner"}, "checks": []})
         def out_of_credits():
             run_id = self.ecc_calls[-1][self.ecc_calls[-1].index("--run-id") + 1]
@@ -4115,7 +4438,8 @@ class Code(unittest.TestCase):
         self.run_pass()
         self.assertEqual(self.labels(), ["bot:in-progress", "bot:pr-open"])
         self.assertIn("Runner switched from `codex` to `claude`", self.posts[0][2])
-        self.assertIn("cross-review, and the merge that waits for it, comes from `codex`", self.posts[0][2])
+        self.assertIn("`codex` reviews it, and the merge waits for that; while `codex` is off, `claude`'s review bot "
+                      "stands in", self.posts[0][2])
         self.assertEqual(self.policy_of(self.ecc_calls[1])["author_providers"], ["claude"])
         w = self.state()["work"]
         self.assertEqual((w["runner"], w["fallback_from"], w["status"]), ("claude", "codex", "pr-open"))
@@ -4125,9 +4449,7 @@ class Code(unittest.TestCase):
         self.assertEqual((bot, label_agent), ("codex-dev", "claude"))
         self.assertIn("with the `claude` runner in place of `codex`", body)
 
-    def test_a_reviewing_runners_usage_limit_backs_off_instead_of_looping(self):
-        # the claude author is fine but the codex reviewer is out of credits: retrying at once would fail the same
-        # way, and with each finished run starting the next pass that would loop
+    def reviewer_limit(self):
         self.ecc_results["drive"] = (3, {"ok": False, "data": {"stop": "needs_owner"}, "checks": []})
         def reviewer_out_of_credits():
             run_id = self.ecc_calls[-1][self.ecc_calls[-1].index("--run-id") + 1]
@@ -4136,6 +4458,27 @@ class Code(unittest.TestCase):
             (d / "u1-attempt1.status.json").write_text(json.dumps({"argv": ["codex", "exec"]}))
             (d / "u1-attempt1.log").write_text("You've hit your usage limit.\n")
         self.during_drive = reviewer_out_of_credits
+
+    def test_a_reviewing_runners_usage_limit_leaves_it_out_of_the_next_run(self):
+        self.reviewer_limit()
+        self.run_pass()
+        self.assertEqual(self.state()["work"]["status"], "quota")
+        self.assertNotIn("quota_wait", self.state())
+        self.assertIn("on the next pass, without `codex` until", self.posts[-1][2])
+        self.during_drive = None
+        self.ecc_results.pop("drive")
+        self.run_pass()                                                  # iwb's policy no longer allows codex
+        self.assertEqual(self.policy_of(self.ecc_calls[-1])["allowed_providers"], ["claude"])
+        self.assertEqual(self.state()["work"]["status"], "pr-open")
+
+    def test_a_reviewing_runners_usage_limit_backs_off_under_the_repositorys_own_policy(self):
+        # the claude author is fine but the codex reviewer is out of credits, and iwb doesn't write the policy that
+        # asks for it: retrying at once would fail the same way, and with each finished run starting the next pass
+        # that would loop
+        own = Path(self.tmp.name, "clone", ".orchestration", "config.yaml")
+        own.parent.mkdir(parents=True)
+        own.write_text("{}")
+        self.reviewer_limit()
         self.run_pass()
         e = self.state()
         self.assertEqual(e["work"]["status"], "quota")
@@ -4179,6 +4522,37 @@ class Code(unittest.TestCase):
         iwb.CONFIG.write_text(json.dumps({**self.PILOT, "runner_fallback": True}))
         self.assertIn("coding waits for the codex usage limit", self.run_pass())
         self.assertEqual(self.ecc_calls, [])
+
+    def test_a_run_needs_nothing_of_an_agent_that_is_off(self):
+        # regression (issue #134, openclaw-ecc-orchestrator#93): with codex out of usage its certification failed, and
+        # every run stopped with "orchestrator certifications won't last the run (codex is not certified)"
+        self.certify(runners=("claude", "groq"))
+        self.approve_plan([REAL_TIER0_UNIT], agent="codex")
+        self.issue["labels"] = ["agent:codex"]
+        self.changed = ["README.md", "skills/README.md"]
+        conf = {**self.PILOT, "agents_off": {"codex": iso_in(3600)}, "runner_fallback": False}   # off by config: hand over
+        iwb.CONFIG.write_text(json.dumps(conf))
+        log = self.run_pass()
+        self.assertIn("codex's issue (labeled so) goes to the claude runner: `codex` is off until", log)
+        policy = self.policy_of(self.ecc_calls[3])
+        self.assertEqual((policy["allowed_providers"], policy["author_providers"], policy["review_independence"]),
+                         (["claude"], ["claude"], "persona"))
+        self.assertEqual(self.state()["work"]["status"], "pr-open")
+        self.assertEqual(self.prs[0][2], "claude")                       # the PR's label names who wrote it
+
+    def test_certifications_of_agents_that_are_on_are_still_required(self):
+        path = iwb.ECC_DEFAULTS["certifications"]
+        self.certify(runners=("codex",))
+        self.assertIn("claude is not certified", iwb.cert_problem(path, 3600, ("codex",)))
+        soon = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 600))
+        Path(path).write_text(json.dumps({"records": [
+            {"runner": "claude", "status": "certified", "expires_at": "2099-01-01T00:00:00Z"},
+            {"runner": "codex", "status": "certified", "expires_at": soon}]}))
+        self.assertIsNone(iwb.cert_problem(path, 3600, ("codex",)))
+        self.assertIn("codex expires", iwb.cert_problem(path, 3600))
+        iwb.CONFIG.write_text(json.dumps({"ecc_runners": ["claude", "codex", "gemini"]}))
+        self.assertEqual(iwb.cert_problem(path, 3600, ("codex",)),
+                         "orchestrator certifications won't last the run (gemini is not certified)")
 
     def test_runner_family(self):
         for name, fam in (("codex-pr-gh", "codex"), ("gpt-6-astra", "codex"), ("claude-pr-gh", "claude"),
@@ -5164,6 +5538,26 @@ class OrchestratorRouting(unittest.TestCase):
             self.assertEqual((res.runner, res.model), ("codex", model), res.rejected)
         author = self.sel.select_runner(0, REAL_CERTIFIED, None, policy, role="author", risk=c.risk)
         self.assertTrue(self.sel.select_reviewer(author, c, REAL_CERTIFIED, None, policy).ok)
+
+    def test_claude_alone_authors_and_reviews_while_codex_is_off(self):
+        # issue #134: with the certifications of that week (codex failed) the policy must let claude do both
+        policy = self.schemas.load_repository_policy(json.dumps(iwb.orchestrator_policy("claude", off=("codex",))))
+        certified = [r for r in REAL_CERTIFIED if r != "codex"]
+        for unit_, risk in ((REAL_TIER0_UNIT, "low"), ({**REAL_TIER0_UNIT, "risk": "high"}, "high")):
+            c = self.classify.classify(unit_, policy)
+            self.assertTrue(c.ok)
+            for tier, model in enumerate(("haiku", "sonnet", "opus")):
+                author = self.sel.select_runner(tier, certified, None, policy, role="author", risk="low")
+                self.assertEqual((author.runner, author.model), ("claude", model), author.rejected)
+                reviewer = self.sel.select_reviewer(author, c, certified, None, policy)
+                self.assertEqual((reviewer.ok, reviewer.runner), (True, "claude"), reviewer.reasons)
+                ok, reasons = self.sel.review_satisfies({"runner": "claude", "model": reviewer.model,
+                                                         "tier": reviewer.tier}, author, c, certified, None, policy)
+                self.assertTrue(ok, reasons)
+        # still certified on paper but out of usage: the policy keeps codex out of every role
+        for role in ("author", "review"):
+            res = self.sel.select_runner(1, REAL_CERTIFIED, None, policy, role=role, risk="low")
+            self.assertEqual([x["runner"] for x in res.candidates], ["claude"])
 
     def test_codex_worker_authors_tier0(self):
         res = self.sel.select_runner(0, REAL_CERTIFIED, None, self.policy("codex"), role="author", risk="low")
@@ -7198,6 +7592,91 @@ class AutoMerge(unittest.TestCase):
         self.reviews = [review(HEAD, user="claude-pr-gh[bot]")]
         self.run_pass()
         self.assertEqual(len(self.merges()), 1)
+
+    def stand_in(self, sha=HEAD, text="No findings worth reporting.", at=-600, line=True):
+        r = review(sha, text, user="claude-pr-gh[bot]")
+        if line:
+            r["body"] += "Stand-in review: Codex is off until 2026-12-26 18:02 EST.\n"
+        r["at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + at))
+        return r
+
+    def put_state(self, **fields):
+        iwb.STATE.write_text(json.dumps({**json.loads(iwb.STATE.read_text()), **fields}))
+
+    def test_a_stand_in_review_counts_while_the_reviewer_is_off(self):
+        self.reviews = [self.stand_in()]
+        log = self.run_pass()                                            # codex is on: only its own review counts
+        self.assertIn("no review of the head commit", log)
+        self.assertEqual(self.merges(), [])
+        self.config(agents_off={"codex": iso_in(3600)})
+        self.run_pass()
+        self.assertEqual((len(self.merges()), self.labels()), (1, ["bot:done"]))
+        self.assertIn("the stand-in review of", self.posts[0][2])
+
+    def test_a_stand_in_review_of_an_older_commit_waits(self):
+        self.config(agents_off={"codex": iso_in(3600)})
+        self.reviews = [self.stand_in(sha="d" * 40)]
+        log = self.run_pass()
+        self.assertIn("or, while `codex` is off, by `claude-pr-gh[bot]` yet", log)
+        self.assertEqual(self.merges(), [])
+
+    def test_a_stand_in_review_still_counts_once_the_reviewer_is_back(self):
+        now = time.time()
+        windows = {"codex": [[now - 7200, now - 60]]}
+        two = self.stand_in()
+        two["body"] += "Stand-in review: codex, really.\n"               # model text can't add a line of its own
+        for why, r in (("no line", self.stand_in(line=False)), ("two lines", two),
+                       ("posted before", self.stand_in(at=-9000)), ("posted after", self.stand_in(at=-10)),
+                       ("no time", {**self.stand_in(), "at": None})):
+            with self.subTest(why):
+                self.put_state(_agent_off=windows)
+                self.reviews = [r]
+                self.assertIn("no review of the head commit", self.run_pass())
+                self.assertEqual(self.merges(), [])
+        self.reviews = [self.stand_in()]
+        self.run_pass()
+        self.assertEqual(len(self.merges()), 1)
+
+    def test_iwb_remembers_that_the_reviewer_was_off(self):
+        self.config(agents_off={"codex": iso_in(3600)})
+        self.run_pass()                                                  # waits for a review; records the window
+        self.config()
+        self.reviews = [self.stand_in(at=0)]
+        state = json.loads(iwb.STATE.read_text())
+        state["_agent_off"]["codex"][0][0] -= 60
+        self.put_state(**state)
+        self.run_pass()
+        self.assertEqual(len(self.merges()), 1)
+
+    def test_the_usual_review_of_the_head_beats_a_stand_ins(self):
+        self.config(agents_off={"codex": iso_in(3600)})
+        self.reviews = [review(HEAD, P2_FINDING), self.stand_in()]
+        self.run_pass()
+        self.assertEqual((self.merges(), self.work()["repair"]["status"]), ([], "pushed"))
+
+    def test_a_stand_in_review_gets_past_no_check(self):
+        self.config(agents_off={"codex": iso_in(3600)})
+        self.reviews = [self.stand_in(text=P2_FINDING)]                  # P0-P2 still blocks: a claude-only repair round
+        self.certify_claude_only()
+        self.run_pass()
+        self.assertEqual((self.merges(), self.work()["repair"]["status"]), ([], "pushed"))
+        args = self.ecc_calls[1]
+        policy = json.loads(Path(args[args.index("--policy-file") + 1]).read_text())
+        self.assertEqual((policy["allowed_providers"], policy["author_providers"]), (["claude"], ["claude"]))
+        self.save_entry()
+        self.reviews = [self.stand_in()]
+        self.files = [{"file": ".github/workflows/ci.yml", "old": ""}]
+        self.run_pass()
+        self.assertEqual((self.merges(), self.labels()), ([], ["bot:needs-kenny"]))
+        self.save_entry(), self.posts.clear()
+        self.files = [{"file": "src/parser.py", "old": ""}]
+        self.checks = [{"name": "tests", "status": "completed", "conclusion": "failure"}]
+        self.run_pass()
+        self.assertEqual((self.merges(), self.labels()), ([], ["bot:needs-kenny"]))
+
+    def certify_claude_only(self):
+        Path(iwb.ECC_DEFAULTS["certifications"]).write_text(json.dumps({"results": [
+            {"record": {"runner": "claude", "status": "certified", "expires_at": "2099-01-01T00:00:00Z"}}]}))
 
     def test_a_repair_round_never_switches_runner(self):
         # the round's author must stay the PR's: its reviewer was chosen as the other family of that runner
