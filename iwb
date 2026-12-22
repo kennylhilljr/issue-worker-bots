@@ -1050,7 +1050,7 @@ def cli_error(line):
         return line
     try:
         event = json.loads(line)
-    except ValueError:
+    except (ValueError, RecursionError):
         return ""
     if event.get("type") == "result":
         said = event.get("result") if event.get("is_error") is True else ""
@@ -1066,7 +1066,8 @@ def usage_limit_line(text):
     """The message in which a CLI says it is out of usage, or None. Only one that a line of the CLI's own (cli_error)
     starts with, among the last few: the rest of a failed run's output quotes the issue and the repository's files,
     and a false match would turn the agent off and bring in a stand-in."""
-    for line in [x for x in (text or "").splitlines() if x.strip()][-3:]:
+    # split("\n"), not splitlines(): U+2028 and the like inside a JSON event would make a line of the text it quotes
+    for line in [x for x in (text or "").split("\n") if x.strip()][-3:]:
         said = cli_error(line)
         if QUOTA_RX.match(re.sub(r"^(?:(?:API )?Error:\s*)?(?:(?:Claude )?(?:AI )?(?=usage limit)|"
                                  r"your? (?=exceeded|credit))?", "", said, flags=re.I)):
@@ -2377,9 +2378,12 @@ def stand_in_model(agent, planner_model, conf):
             isinstance(own, dict) and isinstance(own.get("model"), str) and own["model"]):
         log_once('config.json stand_in_models must look like {"claude": {"model": "sonnet"}}; using the default')
         own = None
-    planner = planner_model or analysis_model(agent)["model"]
-    picks = ([own] if own else []) + [STAND_IN_MODELS[agent], analysis_model(agent), ANALYSIS_MODELS[agent]]
-    return {**next(m for m in picks if m["model"] not in planner and planner not in m["model"]), "effort": "high"}
+    usual = {**ANALYSIS_MODELS[agent], **conf.get("analysis_models", {}).get(agent, {})}
+    planner = str(planner_model or usual["model"])
+    picks = ([own] if own else []) + [STAND_IN_MODELS[agent], usual, ANALYSIS_MODELS[agent]]
+    others = [m for m in picks if m["model"] != planner]
+    return {**next((m for m in others if m["model"] not in planner and planner not in m["model"]), others[0]),
+            "effort": "high"}
 
 
 def plan_approver(entry, level, state, conf):

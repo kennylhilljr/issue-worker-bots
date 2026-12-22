@@ -409,8 +409,10 @@ class AgentsOff(unittest.TestCase):
         for line in (event(type="item.completed", item={"type": "command_execution", "aggregated_output": said}),
                      event(type="item.completed", item={"type": "agent_message", "text": said}),
                      event(type="result", is_error=False, result=said), event(type="error", message=None),
-                     "[stdout] {" + said):
-            self.assertIsNone(iwb.usage_limit_line(line), line)
+                     "[stdout] {" + said, '{"a":' * 100000,
+                     *('[stdout] {"type":"item.completed","item":{"text":"x' + sep + said + '"}}'
+                       for sep in "\u2028\u2029\x85")):            # line breaks to splitlines(), not to the log
+            self.assertIsNone(iwb.usage_limit_line(line), line[:80])
         for said in ("You exceeded your current quota, please check your plan", "Credit balance is too low",
                      "API Error: Your credit balance is too low"):
             self.assertEqual(iwb.usage_limit_line(said), said)
@@ -440,8 +442,7 @@ class AgentsOff(unittest.TestCase):
     def test_a_plan_is_never_judged_by_the_model_that_wrote_it(self):
         for agent, model, other in (("claude", "sonnet", "opus"), ("codex", "gpt-5.6-sol", "gpt-6-astra")):
             conf = {k: {agent: {"model": model}} for k in ("analysis_models", "stand_in_models")}
-            iwb.CONFIG.write_text(json.dumps(conf))          # every configured model is the planner's
-            for planner in (model, None):                    # None: an entry that didn't record it
+            for planner in (model, None):    # every configured model is the planner's; None: not recorded
                 self.assertEqual(iwb.stand_in_model(agent, planner, conf)["model"], other)
 
 
