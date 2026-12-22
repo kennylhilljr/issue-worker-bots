@@ -3295,7 +3295,7 @@ class Stopped(Exception):
 
 # A runner CLI out of credits fails every attempt in seconds; the orchestrator sees only runner_exit_1, spends the
 # unit's attempts and stops with needs_owner. Nothing about the plan is wrong, so iwb waits instead of blocking.
-QUOTA_RX = re.compile(r"(?i)(?:you(?:'|’)ve hit your (?:[\w-]+ ){0,2}limit|usage limit reached|insufficient_quota|"
+QUOTA_RX = re.compile(r"(?i)(?:you(?:'|’)ve hit your (?:(?!rate\b)[\w-]+ ){0,2}limit|usage limit reached|insufficient_quota|"
                       r"exceeded your current quota|credit balance is too low)[^\"\n]{0,200}")
 RESET_RX = re.compile(r"try again at ([A-Z][a-z]{2}) (\d{1,2})(?:st|nd|rd|th)?, (\d{4}),? (\d{1,2}:\d{2} ?[AP]M)")
 QUOTA_MAX_WAIT = 7 * 86400   # never trust a parsed reset time further out than this

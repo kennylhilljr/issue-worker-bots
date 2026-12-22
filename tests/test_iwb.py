@@ -324,6 +324,10 @@ class AgentsOff(unittest.TestCase):
     def setUp(self):
         iwb.CONFIG_LOGGED.clear()
         self.addCleanup(iwb.CONFIG_LOGGED.clear)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(setattr, iwb, "CONFIG", iwb.CONFIG)
+        iwb.CONFIG = Path(tmp.name, "config.json")               # never the host's own models
 
     def off(self, value, now=None):
         out = io.StringIO()
@@ -386,7 +390,8 @@ class AgentsOff(unittest.TestCase):
         self.assertEqual(iwb.usage_limit_line("skills list.\n" + CODEX_LIMIT + "\n" + CODEX_LIMIT + "\n"), CODEX_LIMIT)
         for line in ("Claude AI usage limit reached|1794543660", "You've hit your limit · resets 3am"):
             self.assertEqual(iwb.usage_limit_line(line), line)
-        for text in (CODEX_LIMIT + "\n1\n2\n3\nERROR: stream closed", "the README says You've hit your usage limit", "", None):
+        for text in ("You've hit your rate limit, retrying", CODEX_LIMIT + "\n1\n2\n3\nERROR: stream closed",
+                     "the README says You've hit your usage limit", "", None):
             self.assertIsNone(iwb.usage_limit_line(text))
         now = 1794540000
         self.assertEqual(iwb.quota_reset("Claude AI usage limit reached|1794547200", now), 1794547200)
@@ -433,11 +438,6 @@ class AgentsOff(unittest.TestCase):
             self.assertEqual(iwb.stand_in_model("claude", "opus", {"stand_in_models": bad})["model"], "sonnet")
 
     def test_a_plan_is_never_judged_by_the_model_that_wrote_it(self):
-        saved = iwb.CONFIG
-        self.addCleanup(setattr, iwb, "CONFIG", saved)
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        iwb.CONFIG = Path(tmp.name, "config.json")
         for agent, model, other in (("claude", "sonnet", "opus"), ("codex", "gpt-5.6-sol", "gpt-6-astra")):
             conf = {k: {agent: {"model": model}} for k in ("analysis_models", "stand_in_models")}
             iwb.CONFIG.write_text(json.dumps(conf))          # every configured model is the planner's
@@ -5603,6 +5603,15 @@ class OrchestratorRouting(unittest.TestCase):
         for role in ("author", "review"):
             res = self.sel.select_runner(1, REAL_CERTIFIED, None, policy, role=role, risk="low")
             self.assertEqual([x["runner"] for x in res.candidates], ["claude"])
+
+    def test_codex_alone_authors_and_reviews_while_claude_is_off(self):
+        policy = self.schemas.load_repository_policy(json.dumps(iwb.orchestrator_policy("codex", off=("claude",))))
+        c = self.classify.classify(REAL_TIER0_UNIT, policy)
+        for tier, model in enumerate(("gpt-5.6-terra", "gpt-5.6-sol", "gpt-6-astra")):
+            author = self.sel.select_runner(tier, REAL_CERTIFIED, None, policy, role="author", risk="low")
+            self.assertEqual((author.runner, author.model), ("codex", model), author.rejected)
+            reviewer = self.sel.select_reviewer(author, c, REAL_CERTIFIED, None, policy)
+            self.assertEqual((reviewer.ok, reviewer.runner), (True, "codex"), reviewer.reasons)
 
     def test_codex_worker_authors_tier0(self):
         res = self.sel.select_runner(0, REAL_CERTIFIED, None, self.policy("codex"), role="author", risk="low")
