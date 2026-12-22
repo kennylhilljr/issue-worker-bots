@@ -148,6 +148,8 @@ A second way to run the pipeline replaces the five-minute scan with queue jobs f
 | `approval_live` | Turns on plan approval (step 4a) in `tick`. |
 | `coding_live` and `coding_repos` | Turn on coding (step 4b), only in the listed repositories. |
 | `auto_merge` | Turns on the repair round and gated merge (step 5). |
+| `agents_off` | An agent that is off until a given time, for example `{"codex": "2026-12-26T18:02:00-05:00"}`. |
+| `default_agent` | `"claude"` or `"codex"`: takes new issues without an `agent:` label, instead of taking turns. |
 | `analysis_models` | Overrides the models used for analysis. |
 | `analysis_concurrency` | Analyses run at once per pass (default 3). |
 | `analysis_cap_per_issue` | Analyses one issue may get in 24 hours (default 6). |
@@ -163,7 +165,7 @@ Environment variables: `PRBOT_PATH` (the `prbot` script), `IWB_ECC` (the orchest
 
 `iwb intake` makes one pass over open issues on every repository the worker bots are installed on. An issue is picked up when Kenny or an account in `trusted_openers` opened it, or when Kenny himself added the `bot:work` label. Issues labeled `bot:skip`, issues assigned to a person, and pull requests are left alone. The chosen worker bot adds `bot:queued` and posts one comment.
 
-The worker is chosen by an `agent:claude` or `agent:codex` label; otherwise the two alternate. Each issue is picked up once: a hidden marker in the bot's comment prevents a second pick-up even if the state file is lost. A pass picks up at most 5 issues.
+The worker is chosen by an `agent:claude` or `agent:codex` label; otherwise `default_agent` in `config.json` takes it, or the two alternate when that is not set. While the chosen agent is off, the other one takes the issue (see [When one agent is off](#when-one-agent-is-off)). Each issue is picked up once: a hidden marker in the bot's comment prevents a second pick-up even if the state file is lost. A pass picks up at most 5 issues.
 
 ### Analysis
 
@@ -177,13 +179,17 @@ The model answers with exactly one of:
 | Questions | Up to 5 questions | `bot:needs-info` |
 | A plan | A unit table plus the full plan in orchestrator format, saved to `~/.config/issue-worker-bots/plans/` | `bot:planned` |
 
-Plans are checked before posting (1 to 8 units, files and acceptance commands on every unit, and a cost limit above 0 on each). The checks are listed in [docs/coding-and-merge.md](docs/coding-and-merge.md). Two unusable answers mark the issue `bot:blocked`; removing that label tries again. A model failure such as a usage limit retries after an hour.
+Plans are checked before posting (1 to 8 units, files and acceptance commands on every unit, and a cost limit above 0 on each). The checks are listed in [docs/coding-and-merge.md](docs/coding-and-merge.md). Two unusable answers mark the issue `bot:blocked`; removing that label tries again. A model failure such as an outage retries after an hour.
 
 Each issue gets at most `analysis_cap_per_issue` (default 6) analyses in 24 hours. Replies, edits and `replan` past that label the issue `bot:needs-kenny`, with one comment and an OpenClaw attention event, instead of starting another analysis. Removing the label resets the count and analyzes again. A model that could not run (usage limit, outage, crash) is not counted. `analysis_daily_limit` (no default) caps analyses across all issues in 24 hours; issues past it wait for a later pass.
 
 ### Approval, coding and merge
 
 After a plan is posted, step 4a checks it against policy and sends it to an approving agent. Step 4b then codes approved plans through the orchestrator in `iwb`'s own clone and opens a draft PR as the worker bot. Step 5 runs one repair round on the cross-review's P0 to P2 findings and squash-merges only when a clean review of the exact head commit, passing acceptance commands, no protected path and no failing check all hold. Anything else goes to Kenny with `bot:needs-kenny`. The details are in [docs/coding-and-merge.md](docs/coding-and-merge.md).
+
+### When one agent is off
+
+While Claude or Codex is out of usage, or named in `agents_off` in `config.json`, the other one does its work: it takes and analyzes the issues, codes the plans, and its review bot approves plans and reviews PRs as a stand-in that says so in the comment. The gates stay the same, and the agent comes back by itself at the given time. See [docs/coding-and-merge.md](docs/coding-and-merge.md#when-one-agent-is-off).
 
 ### Talking to the bots
 
@@ -294,9 +300,13 @@ Only comments from Kenny and trusted openers count. Comments from other bots, in
 
 A ready plan waits when `approval_live` is off, when `coding_live` is off, when the repository is missing from `coding_repos`, when the certifications file is missing, when the issue has `bot:stop`, or when `config.json` has `"paused": true`. Comment `status` and the bot's reply names the real state of the issue: which gate is closed, or whether coding is running, stopped or has a PR. Blocked, `bot:stop` and paused issues don't answer commands. The blocked comment explains a block, and removing `bot:blocked` restarts the issue from analysis.
 
+### One agent is out of usage
+
+Nothing to do: the other one covers for it. To set the time by hand, or to take an agent out for another reason, set `agents_off` (see [When one agent is off](#when-one-agent-is-off)). The orchestrator's certifications must include the agent again once it is back: if its certification failed while it was off, coding waits with `codex is not certified` until the next certification run.
+
 ### An analysis keeps failing
 
-A usage limit or outage retries after an hour. Two unusable answers mark the issue `bot:blocked`; remove the label to try again. The log is `~/Library/Logs/issue-intake.log`.
+An outage retries after an hour; at a usage limit the other agent takes over. Two unusable answers mark the issue `bot:blocked`; remove the label to try again. The log is `~/Library/Logs/issue-intake.log`.
 
 ## Contributing
 

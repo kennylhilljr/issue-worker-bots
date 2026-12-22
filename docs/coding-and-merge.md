@@ -68,7 +68,10 @@ These live in `~/.config/issue-worker-bots/config.json`. Nothing is coded until 
 | `ecc_config` | certifications and catalog from the orchestrator runtime | Orchestrator config keys for the run (for example `repo_checks`). Coding waits, without posting, while the certifications file is missing. |
 | `code_concurrency` | 4 | Coding and repair runs going at once, across all repositories. |
 | `max_parallel` | 3 | Of those, the most one runner CLI (`claude` or `codex`) codes at once. |
-| `runner_fallback` | false | When the runner that would code a plan is at its usage limit, the other runner codes it instead of waiting, whatever the plan's approver. The PR's cross-review comes from the family other than the runner that wrote the code (see "Parallel runs"). |
+| `runner_fallback` | true | When the runner that would code a plan is at its usage limit, the other runner codes it instead of waiting, whatever the plan's approver; the PR's review comes from the family other than the runner that wrote the code, or its stand-in. `false` makes the plan wait for the reset; an agent named in `agents_off` hands its plans over either way. |
+| `agents_off` | none | `{"codex": "2026-12-26T18:02:00-05:00"}`: the agent is off until that time (ISO 8601 with an offset), then comes back by itself. A malformed or past value means not off, and is logged. |
+| `default_agent` | none | `"claude"` or `"codex"`: takes new issues without an `agent:` label, instead of taking turns. |
+| `stand_in_models` | `sonnet` / `gpt-5.6-sol` | Per agent, the model that approves plans of its own family while the other agent is off, always at high effort: `{"claude": {"model": "sonnet"}}`. If it is the model that wrote the plan, the next one that differs is used. |
 | `analysis_concurrency` | 3 | Analyses per pass, run at the same time. |
 | `analysis_cap_per_issue` | 6 | Analyses one issue may get in 24 hours before it is labeled `bot:needs-kenny` (1 to 500). |
 | `analysis_daily_limit` | none | Analyses across all issues in 24 hours; past it, issues wait for a later pass (1 to 500). |
@@ -92,16 +95,28 @@ Each run holds two locks under `~/.local/state/issue-worker-bots/locks/` for its
 
 When a run ends it starts a coding pass of its own (with `coding_live`), so a freed slot is used at once and open PRs are looked at. Merges (step 5) still run inside the pass, one at a time under `work.lock`. Each run saves only the fields of its own issue's state entry that it changed, under `state.lock`, so runs and passes saving at once keep each other's changes.
 
-With `runner_fallback`, a plan whose runner hit its usage limit (the "Coding paused" note) is handed to the other runner on the next pass, and the "Coding started" comment says so. The plan's approver does not matter: a `codex` plan approved by `claude-pr-gh` can be coded by `claude`, and a `claude` plan approved by `codex-pr-gh` by `codex`. What keeps the families apart is the PR's review, not the plan's approval.
+A plan whose runner is off is handed to the other runner on the next pass, and the "Coding started" comment says so. The plan's approver does not matter: a `codex` plan approved by `claude-pr-gh` can be coded by `claude`, and a `claude` plan approved by `codex-pr-gh` by `codex`. What keeps the families apart is the PR's review, not the plan's approval.
 
-The worker bot and its branch stay the same. The PR is labeled `agent:<runner>` with the runner that wrote the code. Its cross-review comes from the other family than that runner, and the merge waits for that review. If that family is still at its usage limit, the merge waits for its reset; code is never reviewed by its author's family. The repair round is written by that runner too, and waits for that runner's reset rather than switching. A run that failed because a reviewing runner (not the author) hit its limit waits for that runner's reset before the issue is tried again.
+The worker bot and its branch stay the same. The PR is labeled `agent:<runner>` with the runner that wrote the code. Its cross-review comes from the other family than that runner, or from a stand-in while that family is off, and the merge waits for that review. The repair round is written by that runner too, and waits for that runner rather than switching. When a reviewing runner (not the author) hit its limit, the next run's policy leaves it out; under a repository's own policy the plan waits for the reset.
+
+### When one agent is off
+
+An agent is off until the time `agents_off` gives it, and also, by itself, after its CLI reports a usage limit: until the reset time in the message ("try again at Dec 26th, 2026 6:02 PM", local time), at least 1 hour and at most 7 days, or 1 hour when it names none. It comes back without anyone changing anything. Until then the other agent keeps the pipeline moving, the same way for either one:
+
+- **New issues** go to the agent that is on, also those labeled for the other one; the pick-up comment says why.
+- **Analysis.** An issue of the off agent is analyzed by the other one, which owns the issue once its answer is posted. Plans that exist are kept, and so is this work after the agent comes back, even with its `agent:` label still on the issue; take the label off and add it again to switch the worker. An agent that is off never uses up `analysis_concurrency`.
+- **Approval.** A plan whose usual approver is off is judged by the planner's own family: its review bot, with another model than the planner's (`stand_in_models`). The comment has a `Stand-in approval:` line. The policy gate, `lint-plan` and the red check are the same.
+- **Coding and repair.** A run asks no certification of an agent that is off, and the orchestrator policy that `iwb` writes leaves that agent out, so the author's CLI also reviews inside the run (`review_independence: persona`). A repository's own `.orchestration/config.yaml` is used as it is.
+- **Merge gate.** While the usual reviewer is off, a review of the head commit by the code author's own review bot counts. After the reviewer is back, such a review counts only if it has `prbot`'s one `Stand-in review:` line and was posted while `iwb` saw the reviewer as off. A review of the head by the usual reviewer always goes first. Every other condition of the gate is the same.
+
+The repair round of a PR written by the off agent waits until it is back. With both agents off, analysis, model approvals, coding and scans wait. Set `agents_off` in the `prbot` configuration too: each tool reads its own.
 
 ## Review, repair and gated merge (step 5)
 
 With `"auto_merge": true`, every coding pass (under `work.lock`, after any coding) looks at each issue whose PR is open. A worker's PR is squash-merged by `iwb`, as the worker bot and only while its head is the reviewed commit, when all of these hold:
 
 - it is the worker bot's own non-draft PR from a `bot/` branch and GitHub can merge it cleanly;
-- the latest cross-review by the other agent's review bot reviewed the head commit and has no P0, P1 or P2 findings (P3 findings pass and are listed in the merge comment; a sentence saying there are none, such as "No P1 or P2 findings", is not a finding);
+- the latest cross-review by the other agent's review bot (or its stand-in, see "When one agent is off") reviewed the head commit and has no P0, P1 or P2 findings (P3 findings pass and are listed in the merge comment; a sentence saying there are none, such as "No P1 or P2 findings", is not a finding);
 - the plan's acceptance commands and the repository's `test_commands` pass on a fresh clone of the head (none determinable means no merge);
 - no changed file is a protected path;
 - no check run or commit status on the head is failing or pending.
@@ -114,6 +129,6 @@ After a merge the issue gets a comment and `bot:done`; a PR Kenny merges himself
 
 ## Orchestrator policy and checkout
 
-Each run also gets an orchestrator policy, `~/.local/state/issue-worker-bots/repos/<owner>__<repo>.policy.json`, passed as `--policy-file`. The worker's own CLI authors (`author_providers`), Claude and Codex may review (`allowed_providers`, with `review_independence: persona`), and `cli_models` names each tier's model from "Model choice" in `DESIGN.md`. Budgets follow `max_cost_usd_per_issue`. Without a policy the orchestrator has no Tier 0 model, and every run stopped with `no eligible certified runner for tier 0 (economical) as author`. A repository's own `.orchestration/config.yaml`, or `policy_file` in `ecc_config`, replaces it.
+Each run also gets an orchestrator policy, `~/.local/state/issue-worker-bots/repos/<owner>__<repo>.policy.json`, passed as `--policy-file`. The worker's own CLI authors (`author_providers`), Claude and Codex may review, except one that is off (`allowed_providers`, with `review_independence: persona`), and `cli_models` names each tier's model from "Model choice" in `DESIGN.md`. Budgets follow `max_cost_usd_per_issue`. Without a policy the orchestrator has no Tier 0 model, and every run stopped with `no eligible certified runner for tier 0 (economical) as author`. A repository's own `.orchestration/config.yaml`, or `policy_file` in `ecc_config`, replaces it.
 
 The orchestrator is `../openclaw-ecc-orchestrator/bin/ecc` (override with `IWB_ECC`). Before coding, `iwb` fetches that checkout (or `ecc_path` from `config.json`). If it is on branch `main`, has no changes to tracked files (untracked files are fine) and is only behind `origin/main`, `iwb` fast-forwards it with `git merge --ff-only` and logs it. Otherwise, if `HEAD` is not `origin/main`, coding waits with a log line saying so; `iwb` never resets, stashes or switches branches there. Its state, worktrees and `iwb`'s clones live in `~/.local/state/issue-worker-bots/` (override with `IWB_WORK`), apart from Kenny's own orchestrator runs.

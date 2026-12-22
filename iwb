@@ -30,8 +30,9 @@
       Step 4b: for each plan that step 4a approved and that has a free slot (config.json "code_concurrency",
       default 4, at most "max_parallel", default 3, per runner, one per repository), a coding run started as its own
       process (`iwb code --job FILE`, never run by hand), holding its issue's and repository's locks until it ends.
-      With "runner_fallback" a plan whose runner is usage-limited goes to the other runner, whatever the plan's
-      approver; its PR is reviewed by the family other than the runner that wrote it. Each run: in a repository listed in config.json "coding_repos": an
+      A plan whose runner is off (config.json "agents_off", or its usage limit unless "runner_fallback" is false)
+      goes to the other runner, whatever the plan's approver; its PR is reviewed by the family other than the runner
+      that wrote it, or by a stand-in while that family is off. Each run: in a repository listed in config.json "coding_repos": an
       orchestrator run in iwb's own clone, one commit by the worker bot on bot/<n>-<slug>-<attempt>, and a draft PR marked
       ready (bot:in-progress, then bot:pr-open). In tick only when "coding_live" is true.
       Step 5, when config.json "auto_merge" is true: for each open worker PR, one repair round on P0-P2 findings in
@@ -289,13 +290,139 @@ def qualifies(repo, issue, owner, bot_logins=()):
     return False, f"opened by {issue['user']['login']}, not {owner}"
 
 
-def choose_agent(issue, state):
-    labels = {l["name"] for l in issue.get("labels", [])}
+# ---------- an agent that is off, and the other one covering for it ----------
+# An agent is off until the time config.json "agents_off" gives it, or until the reset time of a usage limit its CLI
+# reported (state["_runner_quota"]). While it is off the other agent does its work; it comes back by itself.
+CONFIG_LOGGED = set()      # config.json problems this process has logged; the values are read many times per pass
+
+
+def log_once(msg):
+    if msg not in CONFIG_LOGGED:
+        CONFIG_LOGGED.add(msg)
+        log(msg)
+
+
+def configured_off(agent, conf, now=None):
+    """config.json "agents_off"[agent], an ISO 8601 time with an offset, as epoch seconds while it is ahead, else 0.
+    A malformed or past value means the agent is not off, and is logged."""
+    now = time.time() if now is None else now
+    table = conf.get("agents_off")
+    if table is None:
+        return 0
+    if not isinstance(table, dict):
+        log_once("config.json agents_off must be an object of agent: time; ignoring it")
+        return 0
+    if set(table) - set(WORKERS):
+        log_once(f"config.json agents_off knows only {' and '.join(WORKERS)}; ignoring the other names")
+    if agent not in table:
+        return 0
+    v = table[agent]
+    try:
+        t = datetime.datetime.fromisoformat(v[:-1] + "+00:00" if v.endswith("Z") else v)   # Python 3.9 reads no Z
+        until = t.timestamp() if t.utcoffset() is not None else None
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        until = None
+    if until is None:
+        log_once(f"config.json agents_off {agent} must be an ISO 8601 time with an offset, such as "
+                 f"2026-12-26T18:02:00-05:00, not {short(repr(v), 60)}; {agent} counts as on")
+        return 0
+    if until <= now:
+        log_once(f"config.json agents_off {agent} is in the past ({short(v, 60)}); {agent} counts as on")
+        return 0
+    return until
+
+
+def agent_off_until(agent, state, conf, now=None):
+    """When `agent` comes back (epoch seconds) while it is off, else 0."""
+    now = time.time() if now is None else now
+    quota = (state.get("_runner_quota") or {}).get(agent, 0)
+    if isinstance(quota, bool) or not isinstance(quota, (int, float)) or quota <= now:
+        quota = 0
+    return max(configured_off(agent, conf, now), quota)
+
+
+def covering_agent(agent, state, conf):
+    """The agent whose CLI does `agent`'s work now: itself while it is on, the other one while it is off, None
+    while both are off."""
+    return next((a for a in (agent, APPROVERS[agent]) if not agent_off_until(a, state, conf)), None)
+
+
+def off_agents(state, conf, keep=None):
+    """The agents that are off, except `keep` (the runner of the run being set up)."""
+    return tuple(a for a in WORKERS if a != keep and agent_off_until(a, state, conf))
+
+
+def off_text(agent, state, conf):
+    until = agent_off_until(agent, state, conf)
+    return f"`{agent}` is off until {local_time(until)}" if until else f"`{agent}` is off"
+
+
+def local_time(at):
+    return time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(at))
+
+
+class UsageLimit(RuntimeError):
+    """A read-only model run ended because its CLI is out of usage; `until` is when that resets."""
+    def __init__(self, agent, message, until):
+        super().__init__(f"{agent} is at its usage limit until {local_time(until)}: {message}")
+        self.agent, self.until = agent, until
+
+
+def note_usage_limit(state, err):
+    """Record that the agent is off until its limit resets, the way a coding run's limit is recorded."""
+    quota = state.get("_runner_quota") or {}
+    state["_runner_quota"] = {**quota, err.agent: max(quota.get(err.agent, 0), err.until)}
+    log(f"{err.agent} is off until {local_time(state['_runner_quota'][err.agent])}: its CLI reported a usage limit")
+
+
+OFF_WINDOWS_KEPT = 30 * 86400   # how long state["_agent_off"] remembers a past window
+
+
+def record_off_windows(state, conf):
+    """state["_agent_off"]: agent -> [[from, until], ...], when each agent was off as iwb saw it, so a stand-in review
+    posted then still counts once the agent is back (pr_gate). An agent that comes back early ends its window."""
+    now, seen = time.time(), state.get("_agent_off")
+    seen = seen if isinstance(seen, dict) else {}
+    out = {}
     for agent in WORKERS:
-        if f"agent:{agent}" in labels:
-            return agent
-    last = state.get("_last_agent")
-    return "codex" if last == "claude" else "claude"   # alternate so neither subscription runs out first
+        old = seen.get(agent)
+        windows = [list(w) for w in (old if isinstance(old, list) else []) if isinstance(w, list) and len(w) == 2
+                   and all(isinstance(x, (int, float)) for x in w) and now - w[1] < OFF_WINDOWS_KEPT]
+        until = agent_off_until(agent, state, conf, now)
+        open_now = bool(windows) and windows[-1][1] > now
+        if until and open_now:
+            windows[-1][1] = until
+        elif until:
+            windows.append([now, until])
+        elif open_now:
+            windows[-1][1] = now
+        if windows:
+            out[agent] = windows
+    if out or seen:
+        state["_agent_off"] = out
+
+
+def agent_label(labels):
+    """The agent an `agent:claude` or `agent:codex` label names, or None."""
+    return next((a for a in WORKERS if f"agent:{a}" in labels), None)
+
+
+def choose_agent(issue, state, conf=None):
+    """The agent for a new issue: its label, else config.json "default_agent", else the two in turn. While that agent
+    is off the other one takes the issue."""
+    conf = read_config() if conf is None else conf
+    want = agent_label({l["name"] for l in issue.get("labels", [])})
+    if not want:
+        default = conf.get("default_agent")
+        if isinstance(default, str) and default in WORKERS:
+            want = default
+        else:
+            if default is not None:
+                log_once(f"config.json default_agent must be {' or '.join(WORKERS)}, not {short(repr(default), 60)}; "
+                         f"taking turns")
+            # alternate so neither subscription runs out first
+            want = "codex" if state.get("_last_agent") == "claude" else "claude"
+    return covering_agent(want, state, conf) or want
 
 
 def run_gh_as(bot, repo, args, permissions=None):
@@ -335,7 +462,8 @@ def cmd_intake(dry_run=False, baseline=False, limit=LIMIT, only=None, repo_filte
     """`only`: a set of "owner/repo#n" keys to look at instead of every open issue (tick --from-queue).
     `listed`: a dict this pass fills with repository -> whether its issues could be read (a sweep's own record)."""
     state, since = load_state()
-    if read_config().get("paused") and not baseline:
+    conf = read_config()
+    if conf.get("paused") and not baseline:
         log("paused in config.json; nothing picked up")
         return 0
     cfg = prbot.load_config()
@@ -382,7 +510,11 @@ def cmd_intake(dry_run=False, baseline=False, limit=LIMIT, only=None, repo_filte
             except SystemExit:
                 mark(key, "deferred", "could not read the issue; will retry")
                 continue
-            agent = choose_agent(issue, state)
+            agent = choose_agent(issue, state, conf)
+            labeled = agent_label({l["name"] for l in issue.get("labels", [])})
+            covers = labeled if labeled and labeled != agent else None
+            if covers:
+                reason += f"; labeled `agent:{covers}`, but {off_text(covers, state, conf)}"
             if WORKERS[agent] not in bots or repo not in installed[WORKERS[agent]]:
                 log(f"{key}: qualifies ({reason}), but {WORKERS[agent]}-gh is not registered or installed here")
                 continue
@@ -401,6 +533,8 @@ def cmd_intake(dry_run=False, baseline=False, limit=LIMIT, only=None, repo_filte
                 mark(key, "failed", f"pick-up failed, will retry: {e}")
                 continue
             state[key] = {"agent": agent, "picked_up_at": time.time(), "comment": url}
+            if covers:
+                state[key]["covers"] = covers      # its label must not hand it back later (cmd_analyze)
             state["_last_agent"] = agent
             log(f"{key}: picked up by {WORKERS[agent]}-gh ({reason}) {url}")
     if not dry_run:
@@ -907,6 +1041,40 @@ def run_cli(cmd, stdin, cwd=None, timeout=MODEL_TIMEOUT, env=None):
 READONLY_TOOLS = "Read,Grep,Glob,Agent"   # the only built-in tools a read-only Claude run has (#116)
 
 
+def cli_error(line):
+    """What a line of a CLI's output says as the CLI itself: the message of a JSON error event (Codex `error` and
+    `turn.failed`, a Claude Code `result` with `is_error`), "" for any other JSON event, since those carry what the
+    model or its commands said, or a plain line as it is. The orchestrator's "[stdout] " prefix is dropped."""
+    line = re.sub(r"^\[(?:stdout|stderr)\]\s*", "", line.strip())
+    if not line.startswith("{"):
+        return line
+    try:
+        event = json.loads(line)
+    except (ValueError, RecursionError):
+        return ""
+    if event.get("type") == "result":
+        said = event.get("result") if event.get("is_error") is True else ""
+    elif event.get("type") in ("error", "turn.failed"):
+        said = event.get("message") or event.get("error")
+        said = said.get("message") if isinstance(said, dict) else said
+    else:
+        said = ""
+    return said.strip() if isinstance(said, str) else ""
+
+
+def usage_limit_line(text):
+    """The message in which a CLI says it is out of usage, or None. Only one that a line of the CLI's own (cli_error)
+    starts with, among the last few: the rest of a failed run's output quotes the issue and the repository's files,
+    and a false match would turn the agent off and bring in a stand-in."""
+    # split("\n"), not splitlines(): U+2028 and the like inside a JSON event would make a line of the text it quotes
+    for line in [x for x in (text or "").split("\n") if x.strip()][-3:]:
+        said = cli_error(line)
+        if QUOTA_RX.match(re.sub(r"^(?:(?:API )?Error:\s*)?(?:(?:Claude )?(?:AI )?(?=usage limit)|"
+                                 r"your? (?=exceeded|credit))?", "", said, flags=re.I)):
+            return said
+    return None
+
+
 def run_model(agent, prompt, stdin, cwd, model=None):
     """Run a model read-only (analysis model by default). Returns its final answer text, or raises RuntimeError.
     `cwd` is a clone of a target repository, whose files a bot may have changed: the CLI loads no settings or hooks
@@ -915,7 +1083,8 @@ def run_model(agent, prompt, stdin, cwd, model=None):
     (`disableAllHooks`), so neither EnterWorktree nor a user plugin hook can change the clone (issue #116).
     Codex gets CODEX_ISOLATION: none of the user's MCP servers or plugins, and no Codex apps or web search, which run
     outside its sandbox (issue #117); its login still comes from CODEX_HOME. Before it starts, codex_preflight
-    refuses the run (CodexConfigError) if any other config layer defines an MCP server (issue #127)."""
+    refuses the run (CodexConfigError) if any other config layer defines an MCP server (issue #127). A run that
+    ends on the CLI's usage limit raises UsageLimit."""
     m = model or analysis_model(agent)
     env = drive_env()
     if agent == "claude":
@@ -942,6 +1111,9 @@ def run_model(agent, prompt, stdin, cwd, model=None):
         code, stdout, stderr = run_cli(cmd, stdin, env=env)
         out = outfile.read_text() if outfile.exists() else ""
     if code != 0 or not out.strip():
+        limit = usage_limit_line(stderr) or usage_limit_line(stdout)
+        if limit:
+            raise UsageLimit(agent, short(limit), quota_reset(limit))
         raise RuntimeError(f"{agent} analysis failed (exit {code}): {(stderr or stdout).strip()[-300:]}")
     return out
 
@@ -1287,9 +1459,10 @@ def cmd_analyze(dry_run=False, limit=None, only=None, repo_filter=None):
                 or repo_filter is not None and not key.startswith(repo_filter + "#"):
             continue
         backfill_plan_at(entry)
-        if time.time() - entry.get("analysis_failed_at", 0) < RETRY_AFTER:
+        if time.time() - entry.get("analysis_failed_at", 0) < RETRY_AFTER \
+                and not agent_off_until(entry.get("analysis_failed_by", entry["agent"]), state, conf):
             mark(key, "waiting")              # the hour after a model failure; a queued event retries later
-            continue
+            continue                          # (a failure of an agent that is off now holds nothing up)
         repo, number = key.rsplit("#", 1)
         try:
             issue, comments, text = issue_text(repo, number, trusted, bot_logins, approver_logins)
@@ -1304,8 +1477,17 @@ def cmd_analyze(dry_run=False, limit=None, only=None, repo_filter=None):
             entry["reason"] = "reopened"
         if "bot:stop" in issue["labels"]:
             continue
-        wanted = next((a for a in WORKERS if f"agent:{a}" in issue["labels"]), None)
-        if wanted and wanted != entry["agent"]:   # Kenny switched the worker: hand the issue over
+        wanted = agent_label(issue["labels"])
+        if wanted in (None, entry["agent"]):
+            entry.pop("covers", None)
+        elif wanted == entry.get("covers"):
+            pass                              # taken over while the labeled agent was off: its work is kept
+        elif agent_off_until(wanted, state, conf) and not agent_off_until(entry["agent"], state, conf):
+            entry["covers"] = wanted
+            log(f"{key}: labeled agent:{wanted}, but {off_text(wanted, state, conf)}; "
+                f"{WORKERS[entry['agent']]}-gh keeps it")
+        else:                                 # Kenny switched the worker: hand the issue over
+            entry.pop("covers", None)
             log(f"{key}: handed from {WORKERS[entry['agent']]}-gh to {WORKERS[wanted]}-gh")
             entry.update(agent=wanted, reason=f"handed over to {WORKERS[wanted]}-gh", attempts=0)
             entry.pop("analysis", None)
@@ -1362,6 +1544,11 @@ def cmd_analyze(dry_run=False, limit=None, only=None, repo_filter=None):
         why = needs_analysis(entry, comments, trusted, digest, edited_at, worker_slugs)
         if not why:
             continue
+        agent = covering_agent(entry["agent"], state, conf)
+        if agent is None or WORKERS[agent] not in cfg:    # nobody can run it: never spends the pass's limit
+            mark(key, "waiting", f"analysis ({why}) waits: {off_text(entry['agent'], state, conf)} and no other "
+                 f"agent can cover")
+            continue
         recent = recent_times(entry.get("analysis_runs") or [], now)
         if len(recent) >= per_issue:
             cap_blocked(key, entry, repo, number, issue, why, len(recent), dry_run)
@@ -1374,19 +1561,53 @@ def cmd_analyze(dry_run=False, limit=None, only=None, repo_filter=None):
             continue
         runs += 1
         SPENT["analyze"] += 1
-        agent, bot = entry["agent"], WORKERS[entry["agent"]]
-        model = analysis_model(agent)["model"]
-        log(f"{key}: analyzing with {model} ({why})")
         jobs.append({"key": key, "entry": entry, "repo": repo, "number": number, "issue": issue, "text": text,
-                     "digest": digest, "replan_at": replan_at, "agent": agent, "bot": bot, "model": model,
-                     "revision_pending": revision_pending(entry), "ran": ran})
+                     "digest": digest, "replan_at": replan_at, "revision_pending": revision_pending(entry), "ran": ran})
+        assign_analysis(jobs[-1], agent, state, conf)
+        log(f"{key}: analyzing with {jobs[-1]['model']} ({why})")
     try:
-        finish_analyses(jobs, run_parallel(analyze_one, jobs, limit), dry_run)
+        results = run_parallel(analyze_one, jobs, limit)
+        for _, err in results:
+            if isinstance(err, UsageLimit):
+                note_usage_limit(state, err)
+        redo = []                             # a limit found out just now: the other agent takes over in this pass
+        for n, (job, (_, err)) in enumerate(zip(jobs, results)):
+            agent = covering_agent(job["agent"], state, conf) if isinstance(err, UsageLimit) else None
+            if agent and WORKERS[agent] in cfg:
+                assign_analysis(job, agent, state, conf)
+                redo.append(n)
+        for n, result in zip(redo, run_parallel(analyze_one, [jobs[n] for n in redo], limit)):
+            results[n] = result
+            if isinstance(result[1], UsageLimit):
+                note_usage_limit(state, result[1])
+        finish_analyses(jobs, results, dry_run)
     finally:                                  # a post failing part way never loses the answers posted before it
         if not dry_run:
             save_state(state, since)
     log(f"analysis pass done: {runs} run{'s' if runs != 1 else ''}")
     return 0
+
+
+def assign_analysis(job, agent, state, conf):
+    """Have `agent` do this analysis. The issue itself changes hands only once that analysis posts (take_over), so
+    until then an earlier plan keeps its author, and with it the right approver."""
+    job.update(agent=agent, bot=WORKERS[agent], model=analysis_model(agent)["model"])
+    owner = job["entry"]["agent"]
+    if agent != owner:
+        labeled = f", although it is labeled agent:{owner}" if agent_label(job["issue"]["labels"]) == owner else ""
+        log(f"{job['key']}: handed from {WORKERS[owner]}-gh to {WORKERS[agent]}-gh{labeled}: "
+            f"{off_text(owner, state, conf)}")
+
+
+def take_over(entry, agent, labels):
+    """The issue is `agent`'s from now on. A label naming the agent it covers for doesn't hand it back."""
+    owner = entry["agent"]
+    if agent != owner:
+        entry["agent"] = agent
+        if agent_label(labels) == owner:
+            entry["covers"] = owner
+        else:
+            entry.pop("covers", None)
 
 
 def cap_blocked(key, entry, repo, number, issue, why, count, dry_run):
@@ -1428,12 +1649,16 @@ def finish_analysis(job, answer, err, dry_run):
         if not dry_run:
             step_blocked(entry, bot, repo, number, issue["title"], A_MARKER, "Analysis", err)
         return
+    agent = job.get("agent", entry["agent"])
+    if isinstance(err, UsageLimit):          # both agents are out: agent_off_until holds the issue, no cooldown
+        mark(key, "waiting", f"analysis waits: {err}")
+        return
     if isinstance(err, (RuntimeError, subprocess.SubprocessError, SystemExit)):
-        entry["analysis_failed_at"] = time.time()
+        entry.update(analysis_failed_at=time.time(), analysis_failed_by=agent)
         mark(key, "failed", f"analysis could not run; retrying in {RETRY_AFTER // 60} minutes: {err}")
         return
     if err is not None and not isinstance(err, ValueError):
-        entry["analysis_failed_at"] = time.time()          # was an uncaught crash of the whole pass
+        entry.update(analysis_failed_at=time.time(), analysis_failed_by=agent)   # was a crash of the whole pass
         mark(key, "failed", f"analysis crashed; retrying in {RETRY_AFTER // 60} minutes: "
              f"{type(err).__name__}: {short(err, 300)}")
         return
@@ -1448,6 +1673,9 @@ def finish_analysis(job, answer, err, dry_run):
                                 "questions are required"), "bot:needs-kenny"
     if err is not None:
         e = err
+        if entry.get("attempts_by", entry["agent"]) != agent:
+            entry["attempts"] = 0            # the other agent's tries don't count against this one
+        entry["attempts_by"] = agent
         entry["attempts"] = entry.get("attempts", 0) + 1
         log(f"{key}: unusable answer ({e}); attempt {entry['attempts']} of {MAX_ATTEMPTS}")
         if entry["attempts"] >= MAX_ATTEMPTS and not dry_run:
@@ -1476,6 +1704,9 @@ def finish_analysis(job, answer, err, dry_run):
         log(f"{key}: would post ({label}):\n{body}")
         return
     url = post(bot, repo, number, body, label)
+    take_over(entry, agent, issue.get("labels", []))
+    for k in ("analysis_failed_at", "analysis_failed_by"):
+        entry.pop(k, None)               # it ran: an earlier failure, maybe the other agent's, holds nothing up now
     if answer["decision"] == "plan":
         PLANS_DIR.mkdir(parents=True, exist_ok=True)
         plan_file = PLANS_DIR / f"{repo.replace('/', '__')}__{number}.json"
@@ -1532,6 +1763,9 @@ APPROVERS = {"claude": "codex", "codex": "claude"}       # worker agent -> agent
 REVIEW_BOTS = {"claude": "claude", "codex": "codex"}     # agent -> prbot name of its review bot (claude-pr-gh, ...)
 APPROVE_LIMIT = 1
 LIGHT_MODELS = {"claude": {"model": "sonnet", "effort": "low"}, "codex": {"model": "gpt-5.6-sol", "effort": "low"}}   # gpt-6.1-sol isn't available on ChatGPT-account Codex
+# A plan's stand-in approver, from the planner's own family while the other agent is off, uses another model than the
+# planner's, always at high effort; config.json "stand_in_models" overrides it per agent
+STAND_IN_MODELS = {"claude": {"model": "sonnet", "effort": "high"}, "codex": {"model": "gpt-5.6-sol", "effort": "high"}}
 DOC_FILE = re.compile(r"(\.(md|mdx|rst|txt|adoc)$|(^|/)docs?/)", re.I)
 RED_TIMEOUT = 600
 P_MARKER = "<!-- iwb:approval -->"
@@ -2134,7 +2368,50 @@ def plan_digest(units):
     return hashlib.sha256(json.dumps(units, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16]
 
 
-def approval_comment(v, approver_slug, model, red, units, dropped=()):
+def stand_in_model(agent, planner_model, conf):
+    """The stand-in approver's model: the first one that isn't the model that wrote the plan. The two built-in ones
+    come last and differ from each other, so there always is one. An alias and a full name of it ("opus",
+    "claude-opus-5-5") count as the same model."""
+    table = conf.get("stand_in_models")
+    own = table.get(agent) if isinstance(table, dict) else None
+    if table is not None and not isinstance(table, dict) or own is not None and not (
+            isinstance(own, dict) and isinstance(own.get("model"), str) and own["model"]):
+        log_once('config.json stand_in_models must look like {"claude": {"model": "sonnet"}}; using the default')
+        own = None
+    usual = {**ANALYSIS_MODELS[agent], **conf.get("analysis_models", {}).get(agent, {})}
+    planner = str(planner_model or usual["model"])
+    picks = ([own] if own else []) + [STAND_IN_MODELS[agent], usual, ANALYSIS_MODELS[agent]]
+    others = [m for m in picks if m["model"] != planner]
+    return {**next((m for m in others if m["model"] not in planner and planner not in m["model"]), others[0]),
+            "effort": "high"}
+
+
+def plan_approver(entry, level, state, conf):
+    """Who judges this plan now: {"agent", "bot", "slug", "model", "note"}. Normally the other agent than the
+    planner; while that one is off, the planner's own agent as a stand-in, and "note" says so. None while neither
+    can run. A plan approved by rule needs no model, so it never waits."""
+    planner = entry["agent"]
+    usual = APPROVERS[planner]
+    agent = covering_agent(usual, state, conf) or (usual if level == "auto" else None)
+    if agent is None:
+        return None
+    slug = prbot.bot_config(REVIEW_BOTS[agent])["slug"]
+    model, note = None, ""
+    if agent != usual:
+        note = (f"Stand-in approval: {off_text(usual, state, conf)}, so `{slug}`, from the same model family as the "
+                f"planner, judged this plan in its place.")
+    if level != "auto":
+        if agent != usual:
+            model = stand_in_model(agent, (entry.get("analysis") or {}).get("model"), conf)
+        elif level == "full":
+            model = {**analysis_model(agent), "effort": "high"}
+        else:
+            model = {**LIGHT_MODELS[agent], **conf.get("approval_models", {}).get(agent, {})}
+    return {"agent": agent, "bot": REVIEW_BOTS[agent], "slug": slug, "model": model, "note": note,
+            "stand_in_for": usual if agent != usual else None}
+
+
+def approval_comment(v, approver_slug, model, red, units, dropped=(), note=""):
     rows = "\n".join(f"| `{uid}` | {'yes' if r['red'] else 'no'}{' (mechanical)' if r['mechanical'] else ''} | "
                      f"{', '.join(str(x['exit']) for x in r['runs'])} |" for uid, r in red.items())
     head = {"approve": "Plan approved", "revise": "Plan needs changes", "reject": "Plan rejected"}[v["verdict"]]
@@ -2143,8 +2420,10 @@ def approval_comment(v, approver_slug, model, red, units, dropped=()):
     adds = "".join(f"\n- `{uid}`: `{c}`" for uid, cs in v.get("add_acceptance", {}).items() for c in cs) \
         if v["verdict"] != "approve" else ""
     gone = "".join(f"\n- `{uid}`: `{c}` — {why}" for uid, c, why in dropped)
-    return (f"{P_MARKER}\n### {head} by `{approver_slug}`\n\n_Review by `{model}`, a different model family "
-            f"from the planner._\n\n{v['summary']}\n" + (f"\n**Changes needed:**{changes}\n" if changes else "")
+    by = f"_Review by `{model}`._\n\n{note}" if note else \
+        f"_Review by `{model}`, a different model family from the planner._"
+    return (f"{P_MARKER}\n### {head} by `{approver_slug}`\n\n{by}\n\n{v['summary']}\n"
+            + (f"\n**Changes needed:**{changes}\n" if changes else "")
             + (f"\nTiers raised: {raised}.\n" if raised else "")
             + (f"\n**Acceptance commands to add:**{adds}\n" if adds else "")
             + (f"\n**Added acceptance commands dropped:**{gone}\n" if gone else "")
@@ -2204,9 +2483,11 @@ def send_back(entry, key, repo, number, worker, issue, digest, problems):
 
 
 def cmd_approve(dry_run=False, limit=APPROVE_LIMIT, only=None, repo_filter=None):
-    """Step 4a for planned issues: policy gate, red check, then approval by the other agent's review bot."""
+    """Step 4a for planned issues: policy gate, red check, then approval by the other agent's review bot (while
+    that agent is off, by the planner's own family as a stand-in: plan_approver)."""
     state, since = load_state()
-    if read_config().get("paused"):
+    conf = read_config()
+    if conf.get("paused"):
         return 0
     cfg = prbot.load_config()
     owner = cfg[next(b for b in WORKERS.values() if b in cfg)]["owner"]
@@ -2221,7 +2502,8 @@ def cmd_approve(dry_run=False, limit=APPROVE_LIMIT, only=None, repo_filter=None)
             continue
         if entry.get("stale_plan"):
             continue                                   # out of date: no approval until a new analysis
-        if time.time() - entry.get("approval_failed_at", 0) < RETRY_AFTER:
+        if time.time() - entry.get("approval_failed_at", 0) < RETRY_AFTER \
+                and not agent_off_until(entry.get("approval_failed_by", APPROVERS[entry["agent"]]), state, conf):
             mark(key, "waiting")
             continue                                   # a model failure (limit, outage) retries after an hour
         try:
@@ -2238,23 +2520,19 @@ def cmd_approve(dry_run=False, limit=APPROVE_LIMIT, only=None, repo_filter=None)
         if issue["state"] != "open" or "bot:stop" in issue["labels"]:
             continue
         agent = entry["agent"]
-        worker, reviewer = WORKERS[agent], REVIEW_BOTS[APPROVERS[agent]]
+        worker = WORKERS[agent]
         violations = policy_violations(units, repo)
         if violations:
             refuse_plan(entry, key, worker, issue, digest, violations, dry_run)
             continue
-        approver_agent = APPROVERS[agent]
         level = approval_level(units)
-        slug = prbot.bot_config(reviewer)["slug"]
-        model = None
-        if level != "auto":
-            model = analysis_model(approver_agent) if level == "full" else \
-                {**LIGHT_MODELS[approver_agent], **read_config().get("approval_models", {}).get(approver_agent, {})}
-            if level == "full":
-                model = {**model, "effort": "high"}
-            if runs >= limit:
-                mark(key, "held", f"approval waits for the next pass (limit {limit})")
-                continue
+        by = plan_approver(entry, level, state, conf)
+        if by is None:
+            mark(key, "waiting", f"approval waits: {' and '.join(off_text(a, state, conf) for a in WORKERS)}")
+            continue
+        if level != "auto" and runs >= limit:
+            mark(key, "held", f"approval waits for the next pass (limit {limit})")
+            continue
         work = None
         try:
             work, branch, sha = clone(repo, worker)
@@ -2271,27 +2549,38 @@ def cmd_approve(dry_run=False, limit=APPROVE_LIMIT, only=None, repo_filter=None)
             if level == "auto":
                 body = (f"{P_MARKER}\n### Plan approved by rule\n\nEvery unit is "
                         f"{'documentation' if all(is_docs_unit(u) for u in units) else 'a small mechanical change'}, "
-                        f"low risk and tier 0 or 1, and the plan passes the policy gate and `lint-plan`, so `{slug}` "
+                        f"low risk and tier 0 or 1, and the plan passes the policy gate and `lint-plan`, so `{by['slug']}` "
                         f"approved it without a model review. The pull request still gets a full cross-review "
-                        f"before it can merge.")
+                        f"before it can merge." + (f"\n\n{by['note']}" if by["note"] else ""))
                 if dry_run:
                     log(f"{key}: would approve by rule (no model)")
                     continue
-                url = post(reviewer, repo, number, body, "bot:approved")
+                url = post(by["bot"], repo, number, body, "bot:approved")
                 entry["approval"] = {"verdict": "approve", "level": "auto", "plan_digest": digest,
-                                     "source_digest": digest, "approver": slug, "model": None,
+                                     "source_digest": digest, "approver": by["slug"], "model": None,
                                      "at": time.time(), "comment": url}
                 log(f"{key}: approved by rule, no model {url}")
                 continue
             runs += 1                          # only a model review counts against the per-pass limit
             SPENT["approve"] += 1
-            log(f"{key}: red check and {level} approval by {slug} with {model['model']} ({model['effort']} effort)")
+            log(f"{key}: red check and {level} approval by {by['slug']} with {by['model']['model']} "
+                f"({by['model']['effort']} effort){' as a stand-in' if by['note'] else ''}")
             red = red_check(units, f"{work}/repo")
             _, _, text = issue_text(repo, number, trusted, bot_logins)   # the same issue text the planner saw
             stdin = (f"# Issue ({issue['url']})\n{text}\n\n# Plan\n```json\n{json.dumps({'units': units}, indent=1)}\n```\n\n"
                      f"# Red check\n```json\n{json.dumps(red, indent=1)}\n```\n")
             prompt = APPROVAL_PROMPT.format(url=issue["url"], repo=repo, branch=branch, sha=sha[:10])
-            v = parse_verdict(run_model(approver_agent, prompt, stdin, f"{work}/repo", model=model))
+            try:
+                raw = run_model(by["agent"], prompt, stdin, f"{work}/repo", model=by["model"])
+            except UsageLimit as e:            # found out just now: the stand-in judges it in this pass
+                note_usage_limit(state, e)
+                other = plan_approver(entry, level, state, conf)
+                if other is None:
+                    raise
+                by = other
+                log(f"{key}: approval by {by['slug']} with {by['model']['model']} instead")
+                raw = run_model(by["agent"], prompt, stdin, f"{work}/repo", model=by["model"])
+            v = parse_verdict(raw)
             kept, dropped = filter_added_acceptance(units, v, repo, f"{work}/repo", branch)
             v = {**v, "add_acceptance": kept}
             if dropped:                        # a bad added command sends the plan back, never into it
@@ -2303,18 +2592,25 @@ def cmd_approve(dry_run=False, limit=APPROVE_LIMIT, only=None, repo_filter=None)
             if not dry_run:
                 step_blocked(entry, worker, repo, number, issue["title"], P_MARKER, "Approval", e)
             continue
+        except UsageLimit as e:                # both agents are out: agent_off_until holds the plan, no cooldown
+            note_usage_limit(state, e)
+            mark(key, "waiting", f"approval waits: {e}")
+            continue
         except (RuntimeError, subprocess.SubprocessError, SystemExit, ValueError) as e:
-            entry["approval_failed_at"] = time.time()
+            entry.update(approval_failed_at=time.time(), approval_failed_by=by["agent"])
             mark(key, "failed", f"approval could not finish; will retry: {e}")
             continue
         finally:
             if work:
                 shutil.rmtree(work, ignore_errors=True)
+        for k in ("approval_failed_at", "approval_failed_by"):
+            entry.pop(k, None)                 # it ran: an earlier failure holds nothing up now
         not_red = [uid for uid, r in red.items() if not r["ok"]]
         if v["verdict"] == "approve" and not_red:
             v = {**v, "verdict": "revise", "changes": [f"Unit {uid}: its acceptance commands already pass on the "
                                                        f"unchanged code, so they can't show the change works." for uid in not_red]}
-        body = approval_comment(v, slug, model["model"], red, units, dropped)
+        reviewer, slug, model = by["bot"], by["slug"], by["model"]
+        body = approval_comment(v, slug, model["model"], red, units, dropped, by["note"])
         if dry_run:
             log(f"{key}: would post ({v['verdict']}):\n{body}")
             continue
@@ -2324,6 +2620,8 @@ def cmd_approve(dry_run=False, limit=APPROVE_LIMIT, only=None, repo_filter=None)
             url = post(reviewer, repo, number, body, "bot:approved")
             entry["approval"] = {"verdict": "approve", "level": level, "plan_digest": plan_digest(units), "source_digest": digest,
                                  "approver": f"{slug}", "model": model["model"], "at": time.time(), "comment": url}
+            if by["stand_in_for"]:
+                entry["approval"]["stand_in_for"] = by["stand_in_for"]
             log(f"{key}: approved by {slug} {url}")
         elif v["verdict"] == "revise" and review_revisions(entry) < 1:
             url = post(reviewer, repo, number, body, "bot:planned")
@@ -2494,7 +2792,10 @@ def scan_locked(repo, conf, *, manual, force, dry_run):
     if not scan_due(record, interval, now, manual=manual, force=force):
         log(f"scan {repo}: not due yet")
         return 0
-    agent = "codex" if state.get("_last_scan_agent") == "claude" else "claude"
+    agent = covering_agent("codex" if state.get("_last_scan_agent") == "claude" else "claude", state, conf)
+    if agent is None:
+        log(f"scan {repo}: {' and '.join(off_text(a, state, conf) for a in WORKERS)}; no scan")
+        return 0
     state["_last_scan_agent"] = agent
     reviews = scan_reviews(repo, conf, now)
     work, found = None, None
@@ -2513,6 +2814,8 @@ def scan_locked(repo, conf, *, manual, force, dry_run):
                 problem = str(e)
     except (RuntimeError, subprocess.SubprocessError, SystemExit, OSError) as e:
         record["failed_at"] = now
+        if isinstance(e, UsageLimit):
+            note_usage_limit(state, e)
         log(f"scan {repo}: failed, will retry in an hour: {short(e, 300)}")
         if isinstance(e, CodexConfigError):     # no issue to block: Kenny hears of it, once until a scan runs
             if not record.get("codex_blocked") and not dry_run:
@@ -2996,7 +3299,7 @@ class Stopped(Exception):
 
 # A runner CLI out of credits fails every attempt in seconds; the orchestrator sees only runner_exit_1, spends the
 # unit's attempts and stops with needs_owner. Nothing about the plan is wrong, so iwb waits instead of blocking.
-QUOTA_RX = re.compile(r"(?i)(?:you(?:'|’)ve hit your usage limit|usage limit reached|insufficient_quota|"
+QUOTA_RX = re.compile(r"(?i)(?:you(?:'|’)ve hit your (?:(?!rate\b)[\w-]+ ){0,2}limit|usage limit reached|insufficient_quota|"
                       r"exceeded your current quota|credit balance is too low)[^\"\n]{0,200}")
 RESET_RX = re.compile(r"try again at ([A-Z][a-z]{2}) (\d{1,2})(?:st|nd|rd|th)?, (\d{4}),? (\d{1,2}:\d{2} ?[AP]M)")
 QUOTA_MAX_WAIT = 7 * 86400   # never trust a parsed reset time further out than this
@@ -3006,8 +3309,8 @@ def quota_reset(text, now=None):
     """When the runner says its limit resets (its message gives local time), kept between RETRY_AFTER and
     QUOTA_MAX_WAIT from now; RETRY_AFTER from now when it names no time."""
     now = time.time() if now is None else now
-    m = RESET_RX.search(text)
-    at = now + RETRY_AFTER
+    m, epoch = RESET_RX.search(text), re.search(r"\|(\d{10})\b", text)   # Claude Code: "...limit reached|<epoch>"
+    at = int(epoch[1]) if epoch else now + RETRY_AFTER
     if m:
         try:
             at = time.mktime(time.strptime(f"{m[1]} {m[2]} {m[3]} {m[4].replace(' ', '')}", "%b %d %Y %I:%M%p"))
@@ -3030,14 +3333,14 @@ def runner_quota(run_id):
             text = f.read_text(errors="replace")
         except OSError:
             continue
-        m = QUOTA_RX.search(text)
-        if not m:
+        limit = usage_limit_line(text)
+        if not limit:
             continue
         try:
             runner = Path(json.loads(f.with_suffix(".status.json").read_text())["argv"][0]).name
         except (OSError, ValueError, KeyError, IndexError, TypeError):
             runner = None
-        return runner, short(m[0]), quota_reset(m[0])
+        return runner, short(limit), quota_reset(limit)
     return None
 
 
@@ -3186,10 +3489,11 @@ def cert_expiry(rec):
     return (t if t.tzinfo else t.replace(tzinfo=datetime.timezone.utc)).timestamp()
 
 
-def cert_problem(path, horizon):
+def cert_problem(path, horizon, off=()):
     """Why the certifications can't carry a run lasting up to `horizon` seconds, or None. Records are read as the
     orchestrator reads them. The worker families must be certified, and no certified runner may expire before the
-    run could end: it would drop out of routing half way through."""
+    run could end: it would drop out of routing half way through. The runners in `off` take no part in the run
+    (orchestrator_policy leaves them out), so nothing is asked of them."""
     try:
         doc = json.loads(Path(path).read_text())
     except (OSError, ValueError) as e:
@@ -3200,8 +3504,10 @@ def cert_problem(path, horizon):
     if not isinstance(records, list):
         return f"no certification records in {path}"
     until = time.time() + horizon
-    certified = {r.get("runner"): r for r in records if isinstance(r, dict) and r.get("status") == "certified"}
-    out = [f"{n} is not certified" for n in read_config().get("ecc_runners", REQUIRED_RUNNERS) if n not in certified]
+    certified = {r.get("runner"): r for r in records if isinstance(r, dict) and r.get("status") == "certified"
+                 and r.get("runner") not in off}
+    out = [f"{n} is not certified" for n in read_config().get("ecc_runners", REQUIRED_RUNNERS)
+           if n not in certified and n not in off]
     out += [f"{n} expires {r.get('expires_at')}" for n, r in sorted(certified.items())
             if cert_expiry(r) is not None and cert_expiry(r) <= until]
     return f"orchestrator certifications won't last the run ({'; '.join(out)})" if out else None
@@ -3506,15 +3812,16 @@ def ready_pr(bot, repo, url):
     run_gh_as(bot, repo, ["pr", "ready", url, "-R", repo])
 
 
-def orchestrator_config(path, conf=None):
+def orchestrator_config(path, conf=None, off=()):
     """Write the orchestrator config for a run: certifications and catalog by default, overridden or extended by
     config.json "ecc_config" (any orchestrator config key, for example repo_checks). RuntimeError if the
-    certifications are missing or would expire before the run could end, since no runner could be assigned."""
+    certifications are missing or would expire before the run could end, since no runner could be assigned. The
+    runners in `off` need none."""
     c = {**ECC_DEFAULTS, **(read_config() if conf is None else conf).get("ecc_config", {})}
     c = {k: os.path.expanduser(v) if isinstance(v, str) else v for k, v in c.items()}
     if not Path(c.get("certifications") or "").is_file():
         raise RuntimeError(f"no orchestrator certifications at {c.get('certifications')}; set ecc_config in config.json")
-    problem = cert_problem(c["certifications"], DRIVE_TIMEOUT)
+    problem = cert_problem(c["certifications"], DRIVE_TIMEOUT, off)
     if problem:
         raise RuntimeError(problem)
     if c.get("catalog") and not Path(c["catalog"]).is_file():
@@ -3531,31 +3838,39 @@ CLI_MODELS = {   # DESIGN.md "Model choice": each worker's Tier 0, 1 and 2 codin
     "codex": {"economical": "gpt-5.6-terra", "standard": "gpt-5.6-sol", "advanced": "gpt-6-astra"}}
 
 
-def orchestrator_policy(agent, cost=None):
+def orchestrator_policy(agent, cost=None, off=()):
     """The orchestrator policy for a run coded by `agent`'s worker. Without one the orchestrator has no model for
     Tier 0: Claude serves it only through `cli_models` with `review_independence: persona`, Codex only through
     `cli_models`, and the API runners only through `model_preferences`, which iwb can't use since dispatch
     launches coding CLIs only. So every iwb run stopped with `no eligible certified runner for tier 0`. The worker
-    authors; both CLIs may review, the other one first, since the team review prefers another provider."""
+    authors; both CLIs may review, the other one first, since the team review prefers another provider. A provider
+    in `off` is not allowed at all; the author's CLI then reviews too, as another persona in a session of its own
+    (`review_independence: persona`)."""
     cost = float(issue_cost() if cost is None else cost)
     return {"schema_version": "1.0", "high_risk_paths": [".orchestration/**"], "required_checks": [],
             "protected_commands": ["git push*", "git reset --hard*", "rm -rf*", "git clean -fdx*"],
-            "allowed_providers": sorted(CLI_MODELS), "author_providers": [agent], "review_independence": "persona",
+            "allowed_providers": sorted(p for p in CLI_MODELS if p == agent or p not in off),
+            "author_providers": [agent], "review_independence": "persona",
             "budget": {"max_cost_usd_per_unit": cost, "max_cost_usd_total": cost,
                        "max_minutes_per_unit": DRIVE_TIMEOUT // 60},
             "cli_models": copy.deepcopy(CLI_MODELS)}
 
 
-def policy_args(d, repo, agent, conf=None, cost=None):
+def own_policy(d, conf):
+    """Whether the run uses a policy iwb didn't write: config.json "ecc_config" names a `policy_file`, or the clone
+    `d` has its own `.orchestration/config.yaml`."""
+    return bool(conf.get("ecc_config", {}).get("policy_file")) or (Path(d) / ".orchestration" / "config.yaml").exists()
+
+
+def policy_args(d, repo, agent, conf=None, cost=None, off=()):
     """`--policy-file` with iwb's policy for `agent`, or nothing when the repository has its own
     `.orchestration/config.yaml` or config.json "ecc_config" names a `policy_file`; those win. `conf` is the
     config.json snapshot the run's orchestrator config was written from, so both agree on `policy_file`."""
     conf = read_config() if conf is None else conf
-    own = Path(d) / ".orchestration" / "config.yaml"
-    if conf.get("ecc_config", {}).get("policy_file") or own.exists():
+    if own_policy(d, conf):
         return []
     path = WORK_DIR / "repos" / f"{repo.replace('/', '__')}.policy.json"
-    path.write_text(json.dumps(orchestrator_policy(agent, issue_cost(conf) if cost is None else cost), indent=1)
+    path.write_text(json.dumps(orchestrator_policy(agent, issue_cost(conf) if cost is None else cost, off), indent=1)
                     + "\n")
     return ["--policy-file", str(path)]
 
@@ -3578,13 +3893,14 @@ def code_plan(key, entry, issue, state, since, ecc):
     (WORK_DIR / "repos").mkdir(parents=True, exist_ok=True)
     conf = read_config()            # one snapshot for the whole run: config.json may change while it drives
     cost = issue_cost(conf)         # before any post: a bad value stops here, not after "Coding started"
-    ecc_cfg = orchestrator_config(WORK_DIR / "repos" / f"{repo.replace('/', '__')}.ecc.json", conf)
-    drift = orchestrator_drift()
-    if drift:
-        raise RuntimeError(drift)
     agent, w = entry["agent"], entry["work"]
     worker = WORKERS[agent]
     runner = w.get("runner") or agent   # another runner than the worker's own only by pick_runner's fallback
+    off = off_agents(state, conf, keep=runner)
+    ecc_cfg = orchestrator_config(WORK_DIR / "repos" / f"{repo.replace('/', '__')}.ecc.json", conf, off)
+    drift = orchestrator_drift()
+    if drift:
+        raise RuntimeError(drift)
     units = json.loads(Path(entry["plan_file"]).read_text())["units"]
     if plan_digest(units) != w.get("plan_digest"):
         log(f"{key}: the plan file changed since its approval; not coding it")   # a new analysis replaced it
@@ -3603,16 +3919,16 @@ def code_plan(key, entry, issue, state, since, ecc):
     branch = f"bot/{number}-{slugify(issue['title'])}-{hashlib.sha256(run_id.encode()).hexdigest()[:6]}"
     wslug = prbot.bot_config(worker)["slug"]
     url = post(worker, repo, number, f"{W_MARKER}\nPlan approved by `{w['approver']}`. Coding started on "
-               f"`{branch}` (orchestrator run `{run_id}`).{fallback_note(entry, runner, agent, state)}",
+               f"`{branch}` (orchestrator run `{run_id}`).{fallback_note(entry, runner, agent, state, conf)}",
                "bot:in-progress")
     w.update(status="in-progress", branch=branch, run_id=run_id, started_at=time.time(), started_comment=url)
     save_state(state, since)        # a pass that dies mid-run leaves in-progress behind, which the next pass reports
     log(f"{key}: coding started, run {run_id}")
-    in_use = orchestrator_held().__enter__()
+    in_use, d = orchestrator_held().__enter__(), None
     try:
         d, default, base = checkout(repo, worker, branch, number, issue, units)
         w["plan_sha256"] = drive_units(ecc, d, repo, number, runner, units, branch, run_id, w["approver"], conf,
-                                       cost, ecc_cfg)
+                                       cost, ecc_cfg, off)
         sha = publish(worker, repo, d, base, branch, default, units, f"{issue['title']} (#{number})\n\nCloses "
                       f"#{number}. Planned by {wslug}, approved by {w['approver']}, orchestrator run {run_id}.")
     except Stopped as e:
@@ -3631,14 +3947,15 @@ def code_plan(key, entry, issue, state, since, ecc):
             limited, msg, until = quota
             runner = limited or runner
             state["_runner_quota"] = {**(state.get("_runner_quota") or {}), runner: until}
-            if runner != (w.get("runner") or agent):
-                entry["quota_wait"] = until   # a reviewing runner: the author isn't limited, so wait for its reset
+            waits = reviewer_wait(entry, runner, w.get("runner") or agent, d, conf, until)
             w.update(status="quota", at=time.time(), problem=f"{runner} usage limit")
-            when = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(until))
+            when = local_time(until)
+            again = f"after {when}" if waits or pick_runner(entry, state, conf)[0] is None else \
+                f"on the next pass, without `{runner}` until {when}"
             try:
                 post(worker, repo, number, f"{W_MARKER}\nCoding paused: the `{runner}` runner hit its usage limit "
                      f"(run `{run_id}`): {msg}\n\nNothing was pushed and the approved plan stands. Coding starts "
-                     f"again from it after {when}.", "bot:approved")
+                     f"again from it {again}.", "bot:approved")
             except RuntimeError as err:
                 log(f"{key}: could not post the usage-limit note: {err}")
             mark(key, "waiting", f"coding paused: {runner} usage limit until {when}")
@@ -3651,7 +3968,7 @@ def code_plan(key, entry, issue, state, since, ecc):
     rows = "\n".join(f"| `{u['id']}` | {u['title']} | {u['routing']['initial_tier']} |" for u in units)
     body = (f"Closes #{number}\n\nPlanned by `{wslug}` ({entry['analysis'].get('comment', '')}), approved by "
             f"`{w['approver']}` ({w.get('approval_comment', '')}), coded by orchestrator run `{run_id}`"
-            f"{f' with the `{runner}` runner in place of `{agent}` (usage limit)' if runner != agent else ''}.\n\n"
+            f"{f' with the `{runner}` runner in place of `{agent}` (off)' if runner != agent else ''}.\n\n"
             f"| Unit | What | Tier |\n| --- | --- | --- |\n{rows}\n\niwb squash-merges this PR only when the cross-review "
             f"of its head has no P0-P2 findings, the acceptance commands pass on the head, no protected path is "
             f"changed and no check fails; otherwise Kenny decides.")
@@ -3662,16 +3979,27 @@ def code_plan(key, entry, issue, state, since, ecc):
     finish_pr(key, entry, issue, state, since)
 
 
-def fallback_note(entry, runner, usual, state):
+def reviewer_wait(entry, limited, author, d, conf, until):
+    """After a run stopped on the `limited` runner's usage limit: set entry["quota_wait"] and return True when the
+    next run would need that runner again although it doesn't author. iwb's own policy leaves out an agent that is
+    off, so that is only the case under another policy (own_policy) or for a runner that isn't an agent."""
+    if limited == author or limited in WORKERS and not (d and own_policy(d, conf)):
+        return False
+    entry["quota_wait"] = until
+    return True
+
+
+def fallback_note(entry, runner, usual, state, conf):
     """The sentence an issue comment adds when `runner` codes in place of `usual` (runner fallback), else ""."""
     if runner == usual:
         return ""
-    until = (state.get("_runner_quota") or {}).get(usual)
-    when = f" until {time.strftime('%Y-%m-%d %H:%M %Z', time.localtime(until))}" \
-        if isinstance(until, (int, float)) and until > time.time() else ""
-    return (f"\n\nRunner switched from `{usual}` to `{runner}`: the `{usual}` runner is at its usage limit{when}. "
-            f"The PR is labeled `agent:{runner}`, so its cross-review, and the merge that waits for it, comes from "
-            f"`{other_runner(runner)}`, the other family than the code's author.")
+    other = other_runner(runner)
+    review = (f"its cross-review, and the merge that waits for it, comes from `{other}`, the other family than the "
+              f"code's author") if not agent_off_until(other, state, conf) else \
+        (f"`{other}` reviews it, and the merge waits for that; while `{other}` is off, `{runner}`'s review bot "
+         f"stands in")
+    return (f"\n\nRunner switched from `{usual}` to `{runner}`: {off_text(usual, state, conf)}. "
+            f"The PR is labeled `agent:{runner}`, so {review}.")
 
 
 def repo_checks_config(d, ecc_cfg):
@@ -3691,7 +4019,7 @@ def repo_checks_config(d, ecc_cfg):
     return path
 
 
-def drive_units(ecc, d, repo, number, agent, units, branch, run_id, approver, conf, cost, ecc_cfg):
+def drive_units(ecc, d, repo, number, agent, units, branch, run_id, approver, conf, cost, ecc_cfg, off=()):
     """The orchestrator run in iwb's clone `d`: review-plan --approve with `approver` as operator, create-run, then
     the same pair for drive, with `branch` as the target. Returns the plan's sha256 as the orchestrator saw it."""
     plan = str(Path(d).parent / f"{Path(d).name}.plan.json")
@@ -3699,7 +4027,7 @@ def drive_units(ecc, d, repo, number, agent, units, branch, run_id, approver, co
     ecc_cfg = repo_checks_config(d, ecc_cfg)
     cfg = ["--config", str(ecc_cfg), "--repo", d, "--target-branch", branch,
            "--state-dir", str(WORK_DIR / "ecc-state"), "--worktree-root", str(WORK_DIR / "worktrees")] \
-        + policy_args(d, repo, agent, conf, cost)
+        + policy_args(d, repo, agent, conf, cost, off)
     opts = {"env": drive_env()}    # no sandbox-exec: codex can't write under one (DESIGN.md "Safety")
     session = f"iwb.{repo.replace('/', '.')}.{number}"
     approve = ["review-plan", "--json", "--approve", "--operator", approver, "--session", session, "--"]
@@ -3804,7 +4132,7 @@ def pr_facts(repo, url):
     if pr["state"] != "open":
         return {"pr": pr}
     reviews = gh_json(["api", f"repos/{repo}/pulls/{n}/reviews?per_page=100", "--paginate",
-                       "--jq", '.[] | {user: .user.login, body: (.body // ""), url: .html_url}'])
+                       "--jq", '.[] | {user: .user.login, body: (.body // ""), url: .html_url, at: .submitted_at}'])
     files = gh_json(["api", f"repos/{repo}/pulls/{n}/files?per_page=100", "--paginate",
                      "--jq", '.[] | {file: .filename, old: (.previous_filename // "")}'])
     checks = gh_json(["api", f"repos/{repo}/commits/{pr['sha']}/check-runs?per_page=100", "--paginate",
@@ -3817,9 +4145,44 @@ def pr_facts(repo, url):
             "checks": checks}
 
 
-def pr_gate(entry, facts, repo, worker_login, reviewer_login):
+STAND_IN_LINE = "Stand-in review:"      # prbot's line in a review posted for an agent that is off
+
+
+def said_stand_in(review, stand_in):
+    """Whether `review` says it stands in for the usual reviewer (exactly one such line, naming that agent) and was
+    posted in one of the windows iwb recorded that agent as off (record_off_windows)."""
+    lines = [x.strip() for x in review["body"].splitlines() if x.strip().startswith(STAND_IN_LINE)]
+    if len(lines) != 1 or stand_in["for"] not in lines[0].lower():
+        return False
+    try:
+        at = iso_epoch(review.get("at"))
+    except (TypeError, ValueError):
+        return False
+    return any(start <= at <= end for start, end in stand_in["windows"])
+
+
+def head_review(reviews, sha, reviewer_login, stand_in=None):
+    """The review of the head commit `sha` that the gate goes by, or None: the latest one by the usual reviewer if it
+    covers the head, whatever a stand-in says. Else the latest one by the stand-in reviewer (the code author's own
+    family) if it covers the head and the usual reviewer is off now, or said_stand_in holds. `stand_in`: {"login",
+    "for": the usual reviewer's agent, "off": when it comes back or 0, "windows"}."""
+    def latest(login):
+        r = next((r for r in reversed(reviews) if r["user"] == login), None)
+        m = REVIEWED.search(r["body"]) if r else None
+        return r if m and sha.startswith(m.group(1)) else None
+    review = latest(reviewer_login)
+    if review or not stand_in:
+        return review
+    review = latest(stand_in["login"])
+    if review and (stand_in["off"] or said_stand_in(review, stand_in)):
+        return {**review, "stand_in": True}
+    return None
+
+
+def pr_gate(entry, facts, repo, worker_login, reviewer_login, stand_in=None):
     """What to do with a worker's open PR: ("merged" | "closed" | "wait" | "kenny", why), ("repair", (review,
-    findings)), or ("accept", (review, P3 findings)) when everything but the acceptance run on the head passed."""
+    findings)), or ("accept", (review, P3 findings)) when everything but the acceptance run on the head passed.
+    `stand_in`: see head_review; every other check is the same for a stand-in's review."""
     w, pr = entry["work"], facts["pr"]
     if pr.get("merged"):
         return "merged", pr.get("merge_commit_sha") or ""
@@ -3831,10 +4194,11 @@ def pr_gate(entry, facts, repo, worker_login, reviewer_login):
     if pr.get("draft"):
         return "kenny", "the PR was turned back into a draft"
     sha = pr["sha"]
-    review = next((r for r in reversed(facts["reviews"]) if r["user"] == reviewer_login), None)
-    m = REVIEWED.search(review["body"]) if review else None
-    if not m or not sha.startswith(m.group(1)):
-        return "wait", f"no review of the head commit `{sha[:10]}` by `{reviewer_login}` yet"
+    review = head_review(facts["reviews"], sha, reviewer_login, stand_in)
+    if not review:
+        also = f" or, while `{stand_in['for']}` is off, by `{stand_in['login']}`" if stand_in and stand_in["off"] \
+            else ""
+        return "wait", f"no review of the head commit `{sha[:10]}` by `{reviewer_login}`{also} yet"
     findings = review_findings(review["body"])
     serious = [f for f in findings if f[0] != "P3"]
     if serious or stray_blocking(review["body"], findings):
@@ -4056,7 +4420,8 @@ def repair_round(key, entry, issue, state, since, ecc, review, findings, sha, ru
     (WORK_DIR / "repos").mkdir(parents=True, exist_ok=True)
     conf = read_config()
     cost = issue_cost(conf)
-    ecc_cfg = orchestrator_config(WORK_DIR / "repos" / f"{repo.replace('/', '__')}.ecc.json", conf)
+    off = off_agents(state, conf, keep=runner)
+    ecc_cfg = orchestrator_config(WORK_DIR / "repos" / f"{repo.replace('/', '__')}.ecc.json", conf, off)
     drift = orchestrator_drift()
     if drift:
         raise RuntimeError(drift)
@@ -4064,7 +4429,7 @@ def repair_round(key, entry, issue, state, since, ecc, review, findings, sha, ru
     w["repair"] = {"status": "running", "from": sha, "run_id": run_id, "review": review.get("url", ""),
                    "findings": len(findings), "units": units, "at": time.time(), "runner": runner}
     save_state(state, since)        # the round is spent from here on: it never runs twice for this PR
-    switched = fallback_note(entry, runner, w.get("runner") or agent, state)
+    switched = fallback_note(entry, runner, w.get("runner") or agent, state, conf)
     try:
         run_gh_as(worker, repo, ["issue", "comment", number, "-R", repo, "--body",
                                  f"{W_MARKER}\nRepair round started on {w['pr']} for {len(findings)} P0-P2 finding"
@@ -4073,10 +4438,11 @@ def repair_round(key, entry, issue, state, since, ecc, review, findings, sha, ru
     except RuntimeError as e:
         log(f"{key}: could not post the repair note: {e}")
     log(f"{key}: repair round started, run {run_id}")
-    in_use = orchestrator_held().__enter__()
+    in_use, d = orchestrator_held().__enter__(), None
     try:
         d, default, base = checkout_pr(repo, worker, w["branch"], sha, number, issue, units)
-        drive_units(ecc, d, repo, number, runner, units, w["branch"], run_id, w["approver"], conf, cost, ecc_cfg)
+        drive_units(ecc, d, repo, number, runner, units, w["branch"], run_id, w["approver"], conf, cost, ecc_cfg,
+                    off)
         new = publish(worker, repo, d, base, w["branch"], default, units,
                       f"Repair round for the review of {w['pr']} (#{number})\n\nOrchestrator run {run_id}.")
     except Stopped as e:
@@ -4090,14 +4456,14 @@ def repair_round(key, entry, issue, state, since, ecc, review, findings, sha, ru
             limited = limited or runner
             state["_runner_quota"] = {**(state.get("_runner_quota") or {}), limited: until}
             w.pop("repair", None)
-            if limited != runner:
-                entry["quota_wait"] = until
-            when = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(until))
+            when = local_time(until)
+            again = f"after {when}" if reviewer_wait(entry, limited, runner, d, conf, until) or limited == runner \
+                else f"on the next pass, without `{limited}` until {when}"
             try:
                 run_gh_as(worker, repo, ["issue", "comment", number, "-R", repo, "--body",
                                          f"{W_MARKER}\nRepair round paused: the `{limited}` runner hit its usage "
                                          f"limit (run `{run_id}`): {msg}\n\nNothing was pushed; the round runs "
-                                         f"again after {when}."])
+                                         f"again {again}."])
             except RuntimeError as err:
                 log(f"{key}: could not post the usage-limit note: {err}")
             mark(key, "waiting", f"repair round paused: {limited} usage limit until {when}")
@@ -4153,7 +4519,8 @@ def merge_now(key, entry, facts, review, minor, commands):
             + ".") if minor else ""
     try:
         w["comment"] = post(worker, repo, number, f"{W_MARKER}\nMerged {w['pr']} (squash `{merged[:10]}`): the "
-                            f"review of `{pr['sha'][:10]}` ({review.get('url', '')}) has no P0-P2 findings and "
+                            f"{'stand-in ' if review.get('stand_in') else ''}review of `{pr['sha'][:10]}` "
+                            f"({review.get('url', '')}) has no P0-P2 findings and "
                             f"{len(commands)} acceptance command{'s' if len(commands) != 1 else ''} passed on it."
                             f"{note}", "bot:done")
     except RuntimeError as e:
@@ -4179,11 +4546,16 @@ def review_prs(keys, state, since, ecc, dry_run, runs, limit, conf, running=None
                 continue
             facts = pr_facts(repo, w["pr"])
             worker_login = prbot.bot_config(worker)["slug"] + "[bot]"
-            reviewer_login = prbot.bot_config(REVIEW_BOTS[other_runner(pr_runner(entry))])["slug"] + "[bot]"
+            author = pr_runner(entry)
+            usual = other_runner(author)
+            reviewer_login = prbot.bot_config(REVIEW_BOTS[usual])["slug"] + "[bot]"
+            stand_in = {"login": prbot.bot_config(REVIEW_BOTS[author])["slug"] + "[bot]", "for": usual,
+                        "off": agent_off_until(usual, state, conf),
+                        "windows": (state.get("_agent_off") or {}).get(usual) or []}
         except (SystemExit, KeyError, IndexError, ValueError) as e:
             mark(key, "deferred", f"could not read the PR {w['pr']}; will retry: {e!r}")
             continue
-        action, detail = pr_gate(entry, facts, repo, worker_login, reviewer_login)
+        action, detail = pr_gate(entry, facts, repo, worker_login, reviewer_login, stand_in)
         if issue["state"] != "open" and action != "merged":     # done by hand: no repair, merge or hand-off
             action, detail = "issue-closed", ""
         if dry_run:
@@ -4206,7 +4578,7 @@ def review_prs(keys, state, since, ecc, dry_run, runs, limit, conf, running=None
                     mark(key, "held", f"repair round waits for the next pass (limit {limit})")
                     continue
                 runner = pr_runner(entry)   # never another family: the PR's reviewer is chosen by its author
-                until = max((state.get("_runner_quota") or {}).get(runner, 0), entry.get("quota_wait", 0))
+                until = max(agent_off_until(runner, state, conf), entry.get("quota_wait", 0))
                 if until > time.time():
                     mark(key, "waiting", f"repair round waits for a usage limit ({runner} runs it) to reset at "
                          f"{time.strftime('%Y-%m-%d %H:%M %Z', time.localtime(until))}")
@@ -4351,19 +4723,20 @@ def runner_family(name):
 
 
 def pick_runner(entry, state, conf):
-    """(runner, None) for the runner CLI to code this issue's plan now, or (None, reset time) while it must wait
-    for a usage limit: the worker's own runner unless it is usage-limited, then with config.json
-    "runner_fallback": true the other one when it is not usage-limited itself, whatever the plan's approver's
+    """(runner, None) for the runner CLI to code this issue's plan now, or (None, time) while it must wait until then:
+    the worker's own runner unless it is off, then the other one when that is on, whatever the plan's approver's
     family: the PR is labeled with the runner that wrote it, so its cross-review (and the merge gate) comes from
-    the other family than the code's author."""
-    now, agent = time.time(), entry["agent"]
-    quota = state.get("_runner_quota") or {}
-    for r in [agent] + [x for x in REQUIRED_RUNNERS if x != agent]:
-        if quota.get(r, 0) > now:
-            continue
-        if r == agent or conf.get("runner_fallback") is True:
-            return r, None
-    return None, quota.get(agent, 0)
+    the other family than the code's author, or from a stand-in while that family is off. config.json
+    "runner_fallback": false makes a plan wait out its own runner's usage limit; "agents_off" hands it over anyway."""
+    agent = entry["agent"]
+    until = agent_off_until(agent, state, conf)
+    if not until:
+        return agent, None
+    other = APPROVERS[agent]
+    if (conf.get("runner_fallback") is not False or configured_off(agent, conf)) \
+            and not agent_off_until(other, state, conf):
+        return other, None
+    return None, until
 
 
 def pr_runner(entry):
@@ -4585,6 +4958,7 @@ def cmd_code(dry_run=False, limit=None, ecc=None, only=None, review=True, intake
     coding = set(conf.get("coding_repos", []))
     runs = 0
     try:
+        record_off_windows(state, conf)
         running = running_runs()
         if running:
             log(f"{len(running)} run{'s' if len(running) != 1 else ''} going: " + ", ".join(
@@ -4654,6 +5028,10 @@ def cmd_code(dry_run=False, limit=None, ecc=None, only=None, review=True, intake
             if issue["state"] != "open" or "bot:stop" in issue["labels"]:
                 continue
             bot = WORKERS[entry["agent"]]
+            if runner and runner != entry["agent"]:
+                labeled = " (labeled so)" if agent_label(issue["labels"]) == entry["agent"] else ""
+                log(f"{key}: {entry['agent']}'s issue{labeled} goes to the {runner} runner: "
+                    f"{off_text(entry['agent'], state, conf)}")
             if dry_run:
                 log(f"{key}: would {step}" + (f" with the {runner} runner" if runner else ""))
                 if step == "code":          # as if it started, so the capacity checks stay true to life
